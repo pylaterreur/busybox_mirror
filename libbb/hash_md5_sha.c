@@ -184,7 +184,7 @@ static void FAST_FUNC md5_process_block64(md5_ctx_t *ctx)
 		0, 7, 14, 5, 12, 3, 10, 1, 8, 15, 6, 13, 4, 11, 2, 9  /* 4 */
 	};
 #endif
-	uint32_t *words = (void*) ctx->wbuffer;
+	bb__aliased_uint32_t *words = (void*) ctx->wbuffer;
 	uint32_t A = ctx->hash[0];
 	uint32_t B = ctx->hash[1];
 	uint32_t C = ctx->hash[2];
@@ -785,7 +785,7 @@ static void FAST_FUNC sha1_process_block64(sha1_ctx_t *ctx)
 	do { \
 		uint32_t work = EXPR(B, C, D); \
 		if (n <= 15) \
-			work += W[n & 15] = SWAP_BE32(((uint32_t*)ctx->wbuffer)[n]); \
+			work += W[n & 15] = SWAP_BE32(((bb__aliased_uint32_t*)ctx->wbuffer)[n]); \
 		if (n >= 16) \
 			work += W[n & 15] = rotl32(W[(n+13) & 15] ^ W[(n+8) & 15] ^ W[(n+2) & 15] ^ W[n & 15], 1); \
 		DO_NOT_TRY_PROPAGATING(W[n & 15]); \
@@ -844,7 +844,7 @@ static void FAST_FUNC sha1_process_block64(sha1_ctx_t *ctx)
 	n = 0;
 	do {
 		uint32_t work = ((c ^ d) & b) ^ d;
-		W[n] = W[n+16] = SWAP_BE32(((uint32_t*)ctx->wbuffer)[n]);
+		W[n] = W[n+16] = SWAP_BE32(((bb__aliased_uint32_t*)ctx->wbuffer)[n]);
 		work += W[n];
 		work += e + rotl32(a, 5) + rconsts[0];
 		/* Rotate by one for next time */
@@ -937,7 +937,7 @@ static void FAST_FUNC sha1_process_block64(sha1_ctx_t *ctx)
 	 * register (making code 6 bytes smaller, not just faster).
 	 */
 	for (i = 0; i < 16; i++)
-		W[i] = W[i+16] = SWAP_BE32(((uint32_t*)ctx->wbuffer)[i]);
+		W[i] = W[i+16] = SWAP_BE32(((bb__aliased_uint32_t*)ctx->wbuffer)[i]);
 
 	a = ctx->hash[0];
 	b = ctx->hash[1];
@@ -1056,7 +1056,7 @@ static void FAST_FUNC sha256_process_block64(sha256_ctx_t *ctx)
 {
 	unsigned t;
 	uint32_t W[64], a, b, c, d, e, f, g, h;
-	const uint32_t *words = (uint32_t*) ctx->wbuffer;
+	const bb__aliased_uint32_t *words = (void*) ctx->wbuffer;
 
 	/* Operators defined in FIPS 180-2:4.1.2.  */
 #define Ch(x, y, z) ((x & y) ^ (~x & z))
@@ -1133,7 +1133,7 @@ static void FAST_FUNC sha512_process_block128(sha512_ctx_t *ctx)
 	uint64_t f = ctx->hash[5];
 	uint64_t g = ctx->hash[6];
 	uint64_t h = ctx->hash[7];
-	const uint64_t *words = (uint64_t*) ctx->wbuffer;
+	const bb__aliased_uint64_t *words = (void*) ctx->wbuffer;
 
 	/* Operators defined in FIPS 180-2:4.1.2.  */
 #define Ch(x, y, z) ((x & y) ^ (~x & z))
@@ -1796,7 +1796,7 @@ static void sha3_process_block72(uint64_t *state)
 		 */
 		for (x = 0; x <= 40;) {
 			uint32_t BC0, BC1, BC2, BC3, BC4;
-			uint32_t *const s32 = (uint32_t*)state;
+			bb__aliased_uint32_t *const s32 = (void*)state;
 #  if SHA3_SMALL
  do_half:
 #  endif
@@ -1907,7 +1907,7 @@ void FAST_FUNC sha3_hash(sha3_ctx_t *ctx, const void *buffer, size_t len)
 		 * Careful wrt unaligned access: can't just use "*(long*)data"!
 		 */
 		unsigned count = iblk_bytes / sizeof(long);
-		long *buf = (long*)ctx->state;
+		bb__aliased_long *buf = (void*)ctx->state;
 		do {
 			long v;
 			move_from_unaligned_long(v, (long*)data);
@@ -1961,3 +1961,101 @@ unsigned FAST_FUNC sha3_end(sha3_ctx_t *ctx, void *resbuf)
 	memcpy(resbuf, ctx->state, hash_len);
 	return hash_len;
 }
+
+#if ENABLE_UNIT_TEST
+
+/* The "abc" examples of RFC 1321, A.5 and of FIPS 180-2, A.1, B.1, C.1 */
+
+BBUNIT_DEFINE_TEST(md5)
+{
+	static const uint8_t want[] = {
+		0x90,0x01,0x50,0x98,0x3c,0xd2,0x4f,0xb0,0xd6,0x96,0x3f,0x7d,0x28,0xe1,0x7f,0x72,
+	};
+	md5_ctx_t ctx;
+	uint8_t hash[MD5_OUTSIZE];
+
+	md5_begin(&ctx);
+	md5_hash(&ctx, "abc", 3);
+	md5_end(&ctx, hash);
+	BBUNIT_ASSERT_EQ(0, memcmp(hash, want, sizeof(want)));
+
+	BBUNIT_ENDTEST;
+}
+
+BBUNIT_DEFINE_TEST(sha1)
+{
+	static const uint8_t want[] = {
+		0xa9,0x99,0x3e,0x36,0x47,0x06,0x81,0x6a,0xba,0x3e,0x25,0x71,0x78,0x50,0xc2,0x6c,
+		0x9c,0xd0,0xd8,0x9d,
+	};
+	sha1_ctx_t ctx;
+	uint8_t hash[SHA1_OUTSIZE];
+
+	sha1_begin(&ctx);
+	sha1_hash(&ctx, "abc", 3);
+	sha1_end(&ctx, hash);
+	BBUNIT_ASSERT_EQ(0, memcmp(hash, want, sizeof(want)));
+
+	BBUNIT_ENDTEST;
+}
+
+BBUNIT_DEFINE_TEST(sha256)
+{
+	static const uint8_t want[] = {
+		0xba,0x78,0x16,0xbf,0x8f,0x01,0xcf,0xea,0x41,0x41,0x40,0xde,0x5d,0xae,0x22,0x23,
+		0xb0,0x03,0x61,0xa3,0x96,0x17,0x7a,0x9c,0xb4,0x10,0xff,0x61,0xf2,0x00,0x15,0xad,
+	};
+	sha256_ctx_t ctx;
+	uint8_t hash[SHA256_OUTSIZE];
+
+	sha256_begin(&ctx);
+	sha256_hash(&ctx, "abc", 3);
+	sha256_end(&ctx, hash);
+	BBUNIT_ASSERT_EQ(0, memcmp(hash, want, sizeof(want)));
+
+	BBUNIT_ENDTEST;
+}
+
+#if NEED_SHA512
+BBUNIT_DEFINE_TEST(sha512)
+{
+	static const uint8_t want[] = {
+		0xdd,0xaf,0x35,0xa1,0x93,0x61,0x7a,0xba,0xcc,0x41,0x73,0x49,0xae,0x20,0x41,0x31,
+		0x12,0xe6,0xfa,0x4e,0x89,0xa9,0x7e,0xa2,0x0a,0x9e,0xee,0xe6,0x4b,0x55,0xd3,0x9a,
+		0x21,0x92,0x99,0x2a,0x27,0x4f,0xc1,0xa8,0x36,0xba,0x3c,0x23,0xa3,0xfe,0xeb,0xbd,
+		0x45,0x4d,0x44,0x23,0x64,0x3c,0xe8,0x0e,0x2a,0x9a,0xc9,0x4f,0xa5,0x4c,0xa4,0x9f,
+	};
+	sha512_ctx_t ctx;
+	uint8_t hash[SHA512_OUTSIZE];
+
+	sha512_begin(&ctx);
+	sha512_hash(&ctx, "abc", 3);
+	sha512_end(&ctx, hash);
+	BBUNIT_ASSERT_EQ(0, memcmp(hash, want, sizeof(want)));
+
+	BBUNIT_ENDTEST;
+}
+#endif
+
+BBUNIT_DEFINE_TEST(sha3)
+{
+	/* NIST's example of SHA3-512 for a message of 1600 bits */
+	static const uint8_t want[] = {
+		0xe7,0x6d,0xfa,0xd2,0x20,0x84,0xa8,0xb1,0x46,0x7f,0xcf,0x2f,0xfa,0x58,0x36,0x1b,
+		0xec,0x76,0x28,0xed,0xf5,0xf3,0xfd,0xc0,0xe4,0x80,0x5d,0xc4,0x8c,0xae,0xec,0xa8,
+		0x1b,0x7c,0x13,0xc3,0x0a,0xdf,0x52,0xa3,0x65,0x95,0x84,0x73,0x9a,0x2d,0xf4,0x6b,
+		0xe5,0x89,0xc5,0x1c,0xa1,0xa4,0xa8,0x41,0x6d,0xf6,0x54,0x5a,0x1c,0xe8,0xba,0x00,
+	};
+	sha3_ctx_t ctx;
+	uint8_t buf[200];
+
+	memset(buf, 0xa3, sizeof(buf));
+	sha3_begin(&ctx);
+	sha3_hash(&ctx, buf, sizeof(buf));
+	sha3_end(&ctx, buf);
+	BBUNIT_ASSERT_EQ(0, memcmp(buf, want, sizeof(want)));
+
+	BBUNIT_ENDTEST;
+}
+
+#endif /* ENABLE_UNIT_TEST */
