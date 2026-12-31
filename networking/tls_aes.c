@@ -117,10 +117,10 @@ static const uint8_t rsbox[] = {
 // applies the S-box to each of the four bytes to produce an output word.
 static uint32_t Subword(uint32_t x)
 {
-	return (sbox[(x >> 24)      ] << 24)
-	|      (sbox[(x >> 16) & 255] << 16)
-	|      (sbox[(x >> 8 ) & 255] << 8 )
-	|      (sbox[(x      ) & 255]      );
+	return ((uint32_t)sbox[(x >> 24)      ] << 24)
+	|      ((uint32_t)sbox[(x >> 16) & 255] << 16)
+	|      ((uint32_t)sbox[(x >> 8 ) & 255] << 8 )
+	|      (          sbox[(x      ) & 255]      );
 }
 
 // This function produces Nb(Nr+1) round keys.
