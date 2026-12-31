@@ -466,9 +466,9 @@ static int process_packet(struct dns_entry *conf_data,
 	/* Append answer Resource Record */
 	memcpy(answb, query_string, query_len); /* name, type, class */
 	answb += query_len;
-	move_to_unaligned32((uint32_t *)answb, htonl(conf_ttl));
+	move_to_unaligned32(answb, htonl(conf_ttl));
 	answb += 4;
-	move_to_unaligned16((uint16_t *)answb, htons(outr_rlen));
+	move_to_unaligned16(answb, htons(outr_rlen));
 	answb += 2;
 	memcpy(answb, answstr, outr_rlen);
 	answb += outr_rlen;

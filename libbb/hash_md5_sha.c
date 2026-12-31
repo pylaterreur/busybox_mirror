@@ -1910,7 +1910,7 @@ void FAST_FUNC sha3_hash(sha3_ctx_t *ctx, const void *buffer, size_t len)
 		long *buf = (long*)ctx->state;
 		do {
 			long v;
-			move_from_unaligned_long(v, (long*)data);
+			move_from_unaligned_long(v, data);
 			*buf++ ^= v;
 			data += sizeof(long);
 		} while (--count);
