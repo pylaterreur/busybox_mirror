@@ -99,8 +99,10 @@
 # define EXTERNALLY_VISIBLE
 #endif
 
-/* At 4.4 gcc become much more anal about this, need to use "aliased" types */
-#if __GNUC_PREREQ(4,4)
+/* At 4.4 gcc become much more anal about this, need to use "aliased" types.
+ * Clang needs them too (it claims to be gcc 4.2).
+ */
+#if __GNUC_PREREQ(4,4) || defined(__clang__)
 # define FIX_ALIASING __attribute__((__may_alias__))
 #else
 # define FIX_ALIASING
