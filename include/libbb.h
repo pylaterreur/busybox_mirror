@@ -268,13 +268,13 @@ PUSH_AND_SET_FUNCTION_VISIBILITY_TO_HIDDEN
 #define MAXINT(T) (T)( \
 	((T)-1) > 0 \
 	? (T)-1 \
-	: (T)~((T)1 << (sizeof(T)*8-1)) \
+	: (T)~(1ULL << (sizeof(T)*8-1)) \
 	)
 
 #define MININT(T) (T)( \
 	((T)-1) > 0 \
 	? (T)0 \
-	: ((T)1 << (sizeof(T)*8-1)) \
+	: (T)(1ULL << (sizeof(T)*8-1)) \
 	)
 
 /* Large file support */
@@ -331,7 +331,7 @@ typedef unsigned long uoff_t;
 # endif
 #endif
 /* scary. better ideas? (but do *test* them first!) */
-#define OFF_T_MAX  ((off_t)~((off_t)1 << (sizeof(off_t)*8-1)))
+#define OFF_T_MAX  ((off_t)~(1ULL << (sizeof(off_t)*8-1)))
 /* Users report bionic to use 32-bit off_t even if LARGEFILE support is requested.
  * On musl, !ENABLE_LFS on 32-bit arches thinks that off_t is 32-bit.
  * We misdetected that. Don't let it build:
