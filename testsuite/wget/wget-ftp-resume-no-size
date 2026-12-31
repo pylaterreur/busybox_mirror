@@ -1,0 +1,66 @@
+#!/bin/sh
+# FEATURE: CONFIG_FEATURE_UNIX_LOCAL CONFIG_FEATURE_WGET_FTP CONFIG_TCPSVD
+
+# "wget -c" from an FTP server which does not have the SIZE command:
+# wget had a wrong total size for the progress bar and drew a much too long one
+
+set -e
+
+die() { printf '%s\n' "${0##*/}: $*" >&2; exit 1; }
+
+# If run as "sh [-x] testsuite/APPLET/THIS_TEST", use busybox from cwd:
+if test -x ./busybox; then
+	bb="$PWD/busybox"
+else
+	bb=`command -v busybox` || die "No busybox"
+	echo "Testing this busybox binary: $bb"
+fi
+
+# Prep
+testdir="${0##*/}.testdir"
+rm -rf "$testdir"
+mkdir "$testdir"
+cd "$testdir"
+# The data connection comes to the same socket
+cat >ftpd.sh <<'EOF'
+if test -e passive; then
+	rm passive
+	while ! test -e retr; do sleep 0.1; done
+	cat rest
+	exit
+fi
+echo "220 Hi"
+while read -r cmd arg; do
+	echo "$cmd $arg" >>ftp.log
+	case $cmd in
+	USER*) echo "230 Logged in";;
+	TYPE*) echo "200 OK";;
+	EPSV*) >passive; echo "229 Passive mode (|||1|)";;
+	PASV*) >passive; echo "227 Passive mode (127,0,0,1,0,1)";;
+	REST*) echo "350 Restarting";;
+	RETR*) >retr; printf '150 Here it comes\r\n226 Done\r\n';;
+	*)     echo "500 Unknown command";;
+	esac
+done
+EOF
+
+# Startup
+"$bb" tcpsvd local:ftp.socket 0 sh ftpd.sh &
+SVPID=$!
+trap 'kill $SVPID 2>/dev/null' EXIT
+sleep 0.1
+
+# Tests
+printf %0100d 0 >out.txt
+printf World >rest
+cat out.txt rest >expected.txt
+"$bb" wget -c -O out.txt ftp://local:ftp.socket/file 2>err.txt \
+	|| die "FAIL: exit code $?: `cat err.txt`"
+grep -q "REST 100" ftp.log || die "FAIL: the download was not resumed"
+cmp expected.txt out.txt || die "FAIL: wrong data"
+echo "PASS: ${0##*/}"
+
+# Cleanup
+kill $SVPID
+wait
+trap - EXIT

@@ -133,7 +133,8 @@ int FAST_FUNC bb_progress_update(bb_progress_t *p,
 		unsigned beg_and_transferred; /* does not need uoff_t, see scaling code */
 		unsigned ratio;
 
-		beg_and_transferred = beg_size + transferred;
+		/* MIN: if totalsize is wrong, do not overflow buf[] below */
+		beg_and_transferred = MIN(beg_size + transferred, totalsize);
 		ratio = 100 * beg_and_transferred / totalsize;
 		/* can't overflow ^^^^^^^^^^^^^^^ */
 		fprintf(stderr, "%3u%% ", ratio);
@@ -213,3 +214,32 @@ int FAST_FUNC bb_progress_update(bb_progress_t *p,
 		fputc('\n', stderr);
 	return notty;
 }
+
+#if ENABLE_UNIT_TEST
+
+BBUNIT_DEFINE_TEST(progress_wrong_totalsize)
+{
+	bb_progress_t pmt;
+	int fd[2], old_stderr;
+	ssize_t len;
+	char buf[1024];
+
+	xpipe(fd);
+	old_stderr = dup(STDERR_FILENO);
+	xmove_fd(fd[1], STDERR_FILENO);
+	bb_progress_init(&pmt, "file");
+	pmt.last_update_sec = 0; /* force update */
+	bb_progress_update(&pmt, /*beg_size:*/ 100, /*transferred:*/ 5, /*totalsize:*/ 5);
+	bb_progress_free(&pmt);
+	xmove_fd(old_stderr, STDERR_FILENO);
+	len = safe_read(fd[0], buf, sizeof(buf) - 1);
+	close(fd[0]);
+
+	BBUNIT_ASSERT_TRUE(len > 0);
+	buf[len] = '\0';
+	BBUNIT_ASSERT_NOTNULL(strstr(buf, " 100% "));
+
+	BBUNIT_ENDTEST;
+}
+
+#endif /* ENABLE_UNIT_TEST */
