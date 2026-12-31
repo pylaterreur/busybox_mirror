@@ -4,7 +4,7 @@
 - State: open
 - Opened: 2026-12-31T13:28:27Z
 - Branch: `progress-bar-overflow`
-- Commit: `d9593bca8fdd827680e94354476290edd877ad9d`
+- Commit: `af58c3b95009e5f56ef8460bf2a8ad94cffa3b5b`
 
 `wget -c` from an FTP server which doesn't have the `SIZE` command overflows a stack buffer in the progress bar if less data comes than was there before. wget aborts if it was built with `_FORTIFY_SOURCE`, and crashes without:
 
@@ -14,7 +14,7 @@ f                   10100% *** buffer overflow detected ***: terminated
 
 **Cause:** if the server doesn't tell the length, `G.content_len` isn't valid: after `REST`, it is `-G.beg_range`. For the last update of the progress bar, `retrieve_file_data()` sets `G.got_clen = 1` all the same. The total size is then too small, and `bb_progress_update()` writes more `*` than fit into `buf[barlength + 1]`.
 
-**Affected:** on master, this happens every time since c558c9e8a. 1.36.1, 1.37.0 and 1.38.0 have the same wrong size and can overflow, too, but rarely. I only read the code of 1.31.1, it is the same. According to the history, the wrong size is there since 2384a357f (1.19.0). 3f868e889 fixed the case that the server reports a smaller size than the local file has, here it reports none.
+**Affected:** on master, this happens every time since c558c9e8a. Releases have the same wrong size and can overflow, too, but rarely. I ran 1.19.0, 1.36.1, 1.37.0 and 1.38.0; 1.31.1 I only read. 1.19.0 is the first one: the progress bar of 1.18.5 stops at 100%. 3f868e889 fixed the case that the server reports a smaller size than the local file has, here it reports none.
 
 **The wrong length has a second effect:** wget takes a complete file for an incomplete one. This happens over HTTP, too: after a redirect which has a `Content-Length` before the `Location` (nginx sends them in this order), if the file itself comes without a length. master then downloads the file 21 times, 1.38.0 exits with "connection closed prematurely".
 

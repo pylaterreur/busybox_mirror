@@ -1,4 +1,4 @@
-From d9593bca8fdd827680e94354476290edd877ad9d Mon Sep 17 00:00:00 2001
+From af58c3b95009e5f56ef8460bf2a8ad94cffa3b5b Mon Sep 17 00:00:00 2001
 From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
 Date: Thu, 31 Dec 2026 12:53:16 +0000
 Subject: [PATCH] wget: fix stack overflow in progress bar on FTP resume with
@@ -13,8 +13,8 @@ bb_progress_update() writes past the end of buf[]:
 
 out.txt              2100% *** buffer overflow detected ***: terminated
 
-Since c558c9e8a, this happens every time. Releases since 1.19.0
-(2384a357f) have the same wrong size, and can overflow too, but rarely.
+Since c558c9e8a, this happens every time. Releases since 1.19.0 can
+overflow too, but rarely. (Before 1.19.0, the bar stopped at 100%.)
 
 If more data came, wget takes the complete file for an incomplete one,
 and tries again, 20 times. The same happens over HTTP if content_len is
