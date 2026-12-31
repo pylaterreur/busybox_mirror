@@ -42,7 +42,7 @@
 | [109](prs/109.md) | uhttpd: don't crash on files with out-of-range modification times | [patch](prs/109.patch) | [copy](https://github.com/pylaterreur/busybox_mirror/pull/36) |
 | [110](prs/110.md) | ftpd: don't send uninitialized data as the time of a file | [patch](prs/110.patch) | [copy](https://github.com/pylaterreur/busybox_mirror/pull/37) |
 | [111](prs/111.md) | nc: don't read past the end of an IPv4 address | [patch](prs/111.patch) | [copy](https://github.com/pylaterreur/busybox_mirror/pull/38) |
-| [112](prs/112.md) | date, tar: don't show uninitialized dates | [patch](prs/112.patch) |  |
+| [112](prs/112.md) | date, tar: don't show uninitialized dates | [patch](prs/112.patch) | [copy](https://github.com/pylaterreur/busybox_mirror/pull/47) |
 | [113](prs/113.md) | telnet: fix two bugs when the buffer for stdin is full | [patch](prs/113.patch) | [copy](https://github.com/pylaterreur/busybox_mirror/pull/39) |
 | [114](prs/114.md) | tls: do not take an empty record for the end of the connection | [patch](prs/114.patch) | [copy](https://github.com/pylaterreur/busybox_mirror/pull/40) |
 | [115](prs/115.md) | libbb: hmac: don't use a buffer outside of its scope | [patch](prs/115.patch) | [copy](https://github.com/pylaterreur/busybox_mirror/pull/41) |
