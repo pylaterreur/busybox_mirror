@@ -1,0 +1,155 @@
+From 4995ad016ece35b1b20a7e758cecfa8cba3a6d5f Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Thu, 31 Dec 2026 05:08:03 +0000
+Subject: [PATCH] tls: client: fail if the server ends the connection in the
+ handshake
+
+tls_xread_handshake_block() returns TLS_EOF if the server closes the
+connection, or sends an alert with an undefined level. The client
+ignores this and parses what is in inbuf: instead of ServerHello, this
+is uninitialized memory. Later, it is the previous message or the alert:
+an alert with the right data is taken for a ServerHelloDone.
+
+This came with commit 5b7ec751d "tls: async (non-blocking) server core".
+Fail as 1.38.0 did, which passes the new tests:
+
+ssl_client: got bad TLS record (len:0) while expecting handshake record
+
+function                                             old     new   delta
+tls_xread_handshake_block_sync                         -      32     +32
+------------------------------------------------------------------------------
+(add/remove: 1/0 grow/shrink: 0/0 up/down: 32/0)               Total: 32 bytes
+
+Assisted-by: Claude Code (Claude Opus 5.6)
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ networking/tls.c           | 26 ++++++++++++++++---------
+ testsuite/ssl_client.tests | 40 ++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 57 insertions(+), 9 deletions(-)
+ create mode 100755 testsuite/ssl_client.tests
+
+diff --git a/networking/tls.c b/networking/tls.c
+index a24c87cb8..70bda78e0 100644
+--- a/networking/tls.c
++++ b/networking/tls.c
+@@ -1727,10 +1727,8 @@ static void find_key_in_der_cert(tls_state_t *tls, uint8_t *der, int len)
+ // TLS Handshake routines
+ 
+ // Like tls_xread_record(), plus the HANDSHAKE type check.
+-// In async mode can return TLS_WANT_READ/TLS_EOF.
+-// Synchronous mode never returns < 0 - it dies.
+-// The sync behavior is to die on short/non-handshake block,
+-// including clean EOF (len 0)
++// Dies on short/non-handshake block.
++// Can return TLS_EOF, and in async mode TLS_WANT_READ.
+ static int tls_xread_handshake_block(tls_state_t *tls, int min_len)
+ {
+ 	struct record_hdr *xhdr;
+@@ -1748,6 +1746,16 @@ static int tls_xread_handshake_block(tls_state_t *tls, int min_len)
+ 	return len;
+ }
+ 
++// Synchronous mode: never returns < 0, dies on clean EOF too
++static int tls_xread_handshake_block_sync(tls_state_t *tls, int min_len)
++{
++	int len = tls_xread_handshake_block(tls, min_len);
++
++	if (len < 0)
++		bad_record_die(tls, "handshake record", 0);
++	return len;
++}
++
+ static ALWAYS_INLINE void fill_handshake_record_hdr(void *buf, unsigned type, unsigned len)
+ {
+ 	struct handshake_hdr {
+@@ -1915,7 +1923,7 @@ static void get_server_hello(tls_state_t *tls)
+ 	uint8_t *cipherid;
+ 	int len, len24;
+ 
+-	len = tls_xread_handshake_block(tls, 74 - 32);
++	len = tls_xread_handshake_block_sync(tls, 74 - 32);
+ 
+ 	hp = (void*)tls->inbuf;
+ 	// 74 bytes:
+@@ -1977,7 +1985,7 @@ static void get_server_cert(tls_state_t *tls)
+ 	uint8_t *certbuf;
+ 	int len, len1;
+ 
+-	len = tls_xread_handshake_block(tls, 10);
++	len = tls_xread_handshake_block_sync(tls, 10);
+ 
+ 	xhdr = (void*)tls->inbuf;
+ 	certbuf = (void*)(xhdr + 1);
+@@ -2453,7 +2461,7 @@ void FAST_FUNC tls_handshake(tls_state_t *tls, const char *sni)
+ 	// (for example, kernel.org does not even accept DH_anon cipher id)
+ 	get_server_cert(tls);
+ 
+-	len = tls_xread_handshake_block(tls, 4);
++	len = tls_xread_handshake_block_sync(tls, 4);
+ 	if (tls->inbuf[RECHDR_LEN] == HANDSHAKE_SERVER_KEY_EXCHANGE) {
+ 		// 459 bytes:
+ 		// 0c   00|01|c7 03|00|17|41|04|87|94|2e|2f|68|d0|c9|f4|97|a8|2d|ef|ed|67|ea|c6|f3|b3|56|47|5d|27|b6|bd|ee|70|25|30|5e|b0|8e|f6|21|5a...
+@@ -2473,7 +2481,7 @@ void FAST_FUNC tls_handshake(tls_state_t *tls, const char *sni)
+ 			process_server_key(tls, len);
+ 
+ 		// read next handshake block
+-		len = tls_xread_handshake_block(tls, 4);
++		len = tls_xread_handshake_block_sync(tls, 4);
+ 	}
+ 
+ 	got_cert_req = (tls->inbuf[RECHDR_LEN] == HANDSHAKE_CERTIFICATE_REQUEST);
+@@ -2489,7 +2497,7 @@ void FAST_FUNC tls_handshake(tls_state_t *tls, const char *sni)
+ 
+ 		/*send_empty_client_cert(tls); - WRONG (breaks handshake hash calc) */
+ 		/* need to hash _all_ server replies first, up to ServerHelloDone */
+-		len = tls_xread_handshake_block(tls, 4);
++		len = tls_xread_handshake_block_sync(tls, 4);
+ 	}
+ 
+ 	if (tls->inbuf[RECHDR_LEN] != HANDSHAKE_SERVER_HELLO_DONE) {
+diff --git a/testsuite/ssl_client.tests b/testsuite/ssl_client.tests
+new file mode 100755
+index 000000000..b9d9da325
+--- /dev/null
++++ b/testsuite/ssl_client.tests
+@@ -0,0 +1,40 @@
++#!/bin/sh
++# Licensed under GPLv2, see file LICENSE in this source tree.
++
++. ./testing.sh
++
++# testing "test name" "command" "expected result" "file input" "stdin"
++
++# Messages of a server which chooses TLS_RSA_WITH_AES_128_GCM_SHA256.
++# The certificate has only what ssl_client looks at: an RSA key.
++hello="16030300 2a 02 000026 0303
++	0000000000000000000000000000000000000000000000000000000000000000
++	00 009c 00"
++cert="16030300 77 0b 000073 000070 00006d
++	306b 3069 020101 3000 3000 3000 3000
++	305c 300d06092a864886f70d0101010500 034b00 3048 0241
++	00c5898759b80143bcba40f8e3bf9028ba6a2b86d4c1b5ed033179d1ec9fc5580c
++	6c5283c5f90fdfd42e889336b7e105f2711d29c88bf85629d46679d5a4b8575b
++	0203010001"
++key_exchange="16030300 04 0c 000000"
++cert_request="16030300 04 0d 000000"
++
++# The server sends $2 and closes the connection
++handshake_eof_test() {
++	testing "ssl_client rejects $1" \
++		"ssl_client -e sh -c 'cat input; exec cat >/dev/null' 2>&1; echo \$?" \
++		"ssl_client: got bad TLS record (len:0) while expecting handshake record\n1\n" \
++		"$(echo "$2" | tr -d ' \t\n' | sed 's/../\\x&/g')" ""
++}
++
++optional SSL_CLIENT
++handshake_eof_test "EOF instead of ServerHello" ""
++handshake_eof_test "EOF instead of Certificate" "$hello"
++handshake_eof_test "EOF after Certificate" "$hello $cert"
++handshake_eof_test "EOF after ServerKeyExchange" "$hello $cert $key_exchange"
++handshake_eof_test "EOF after CertificateRequest" "$hello $cert $cert_request"
++# The level of this alert is not defined, and its data looks like ServerHelloDone
++handshake_eof_test "an alert instead of ServerHelloDone" "$hello $cert 15030300 04 0e000000"
++SKIP=
++
++exit $FAILCOUNT

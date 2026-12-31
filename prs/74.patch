@@ -1,0 +1,179 @@
+From 26992605793cc102e3865ce3891f2bce38eb0777 Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Sun, 27 Dec 2026 12:23:42 +0000
+Subject: [PATCH] *: use bb_simple_*_msg() for messages without format
+ arguments
+
+With CONFIG_WARN_SIMPLE_MSG=y, which allyesconfig sets, gcc 15 and
+clang 21 warn about each call that passes only a fixed message to
+bb_error_msg() and the related functions:
+
+  networking/telnet.c:667:17: warning: 'bb_not_simple_error_msg' is deprecated: use bb_simple_error_msg instead [-Wdeprecated-declarations]
+
+Do what the warnings say at the 15 places that pass a string literal.
+The three udhcp messages built with STRERROR_FMT stay as they are,
+since STRERROR_FMT is "%m" with glibc and musl.
+
+function                                             old     new   delta
+write_to_stdout                                      230     228      -2
+write_to_net                                         682     680      -2
+uhttpd_main                                         1580    1578      -2
+retrieve_file_data                                  1069    1067      -2
+read_from_net                                        731     729      -2
+mkfs_exfat_main                                     1855    1852      -3
+------------------------------------------------------------------------------
+(add/remove: 0/0 grow/shrink: 0/6 up/down: 0/-13)             Total: -13 bytes
+
+Assisted-by: Claude Code (Claude Opus 5.5)
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ networking/telnet.c    |  6 +++---
+ networking/telnetd.c   | 16 ++++++++--------
+ networking/uhttpd.c    |  4 ++--
+ networking/wget.c      |  2 +-
+ util-linux/mkfs_vfat.c |  2 +-
+ 5 files changed, 15 insertions(+), 15 deletions(-)
+
+diff --git a/networking/telnet.c b/networking/telnet.c
+index c073c1d0d..39a0d79da 100644
+--- a/networking/telnet.c
++++ b/networking/telnet.c
+@@ -664,7 +664,7 @@ static int write_to_net(void *this UNUSED_PARAM)
+ 	if (count <= 0) {
+ 		if (count < 0 && errno == EAGAIN)
+ 			return 0;
+-		bb_error_msg("Error sending to foreign host");
++		bb_simple_error_msg("Error sending to foreign host");
+ 		// Stop this flow (NET2OUT continues until netfd EOF)
+ 		ioloop_flow21_forget_read_fd(CONN); //IN2NET
+ 		exit_if_no_fds(ioloop_flow21_drop_write_fd(CONN)); //IN2NET
+@@ -708,7 +708,7 @@ static int write_to_stdout(void *this UNUSED_PARAM)
+ 		ioloop_want_write12(CONN, 0); // have nothing to write anymore
+ 		if (CONN->f12.read_fd < 0) {
+ 			// We saw EOF on read a bit before. Report it now, after buffered data is shown
+-			bb_error_msg("EOF on read from foreign host");
++			bb_simple_error_msg("EOF on read from foreign host");
+ 			exit_if_no_fds(ioloop_flow12_forget_write_fd(CONN)); //NET2OUT
+ 		}
+ 	}
+@@ -759,7 +759,7 @@ static int read_from_net(void *this UNUSED_PARAM)
+ 		ioloop_flow12_drop_read_fd(&G.conn);
+ 		if (iobuf->size == 0) { // buffer drained and network read EOF?
+ 			// we won't reach write_to_stdout(), say it here:
+-			bb_error_msg("EOF on read from foreign host");
++			bb_simple_error_msg("EOF on read from foreign host");
+ 			// buffer drained and net EOF, if stdout happens to be a socket: signal EOF
+ 			shutdown(STDOUT_FILENO, SHUT_WR); // f12.write_fd
+ 			// remove stdout fd
+diff --git a/networking/telnetd.c b/networking/telnetd.c
+index 14f71070f..037c43c0d 100644
+--- a/networking/telnetd.c
++++ b/networking/telnetd.c
+@@ -1214,7 +1214,7 @@ static int test_net2pty_data_integrity(void)
+ 		int fd = xopen("input.bin", O_WRONLY | O_CREAT | O_TRUNC);
+ 		xwrite(fd, input_data, input_size);
+ 		close(fd);
+-		bb_error_msg("wrote input.bin");
++		bb_simple_error_msg("wrote input.bin");
+ 	}
+ #endif
+ 	/* Allocate expected output buffer */
+@@ -1284,7 +1284,7 @@ static int test_net2pty_data_integrity(void)
+ 		int fd = xopen("expected.bin", O_WRONLY | O_CREAT | O_TRUNC);
+ 		xwrite(fd, expected_data, expected_size);
+ 		close(fd);
+-		bb_error_msg("wrote expected.bin");
++		bb_simple_error_msg("wrote expected.bin");
+ 	}
+ #endif
+ 	free(expected_data);
+@@ -1378,7 +1378,7 @@ static int test_net2pty_data_integrity(void)
+ 				break; /* error (parent closed master) - expected */
+ 			}
+ 			/* If happens, probably kernel bug! */
+-			if (retry != 0) bb_error_msg_and_die("READ DATA AFTER EOF/ERROR RETRY!!!");
++			if (retry != 0) bb_simple_error_msg_and_die("READ DATA AFTER EOF/ERROR RETRY!!!");
+ #if SAVE_NET2PTY_ACTUAL
+ 			xwrite(out_fd, read_buf, n);
+ #endif
+@@ -1419,9 +1419,9 @@ static int test_net2pty_data_integrity(void)
+ 		/* This should be done inside ioloop. Check where possible: */
+ 		//free_connection(conn);
+ 		if (close(sock_pair[0]) == 0) /* should be EBADF */
+-			bb_error_msg_and_die("BUG: net read side wasn't closed");
++			bb_simple_error_msg_and_die("BUG: net read side wasn't closed");
+ 		if (close(ptyfd) == 0)
+-			bb_error_msg_and_die("BUG: pty write side wasn't closed");
++			bb_simple_error_msg_and_die("BUG: pty write side wasn't closed");
+ 
+ 		free_ioloop_state(io);
+ 	}
+@@ -1511,7 +1511,7 @@ static int test_pty2net_data_integrity(void)
+ 		int fd = xopen("expected.bin", O_WRONLY | O_CREAT | O_TRUNC);
+ 		xwrite(fd, expected_data, expected_size);
+ 		close(fd);
+-		bb_error_msg("wrote expected.bin");
++		bb_simple_error_msg("wrote expected.bin");
+ 	}
+ #endif
+ 
+@@ -1626,9 +1626,9 @@ static int test_pty2net_data_integrity(void)
+ 		/* This should be done inside ioloop. Check where possible: */
+ 		//free_connection(conn);
+ 		if (close(sock_pair[1]) == 0) /* should be EBADF */
+-			bb_error_msg_and_die("BUG: net write side wasn't closed");
++			bb_simple_error_msg_and_die("BUG: net write side wasn't closed");
+ 		if (close(ptyfd) == 0)
+-			bb_error_msg_and_die("BUG: pty read side wasn't closed");
++			bb_simple_error_msg_and_die("BUG: pty read side wasn't closed");
+ 
+ 		free_ioloop_state(io);
+ 	}
+diff --git a/networking/uhttpd.c b/networking/uhttpd.c
+index 2bf7c16a4..3873524e1 100644
+--- a/networking/uhttpd.c
++++ b/networking/uhttpd.c
+@@ -1272,7 +1272,7 @@ static void cgi_setup_env(http_conn_t *c,
+ 	}
+ 	// Sanity check
+ 	if (p > (char*)G.envp)
+-		bb_error_msg_and_die("BUG: envbuf[] overflow");
++		bb_simple_error_msg_and_die("BUG: envbuf[] overflow");
+ 	// The rest of our environment (PATH etc)
+ 	if (environ)
+ 		for (i = 0; environ[i] != NULL; i++)
+@@ -2834,7 +2834,7 @@ int uhttpd_main(int argc UNUSED_PARAM, char **argv)
+ 				if (p) { // parse PREFIX
+ 					*p++ = ':';
+ 					if (*p != '/') // script names must start with '/'
+-						bb_error_msg_and_die("-n PREFIX must start with '/'");
++						bb_simple_error_msg_and_die("-n PREFIX must start with '/'");
+ 					spec->prefix = p;
+ 				} // else: -n LIMIT:[SEC] ->prefix is ""
+ 			} // else: -n LIMIT, ->t_sec=0, ->prefix=""
+diff --git a/networking/wget.c b/networking/wget.c
+index 5cdef1935..1d5111fe4 100644
+--- a/networking/wget.c
++++ b/networking/wget.c
+@@ -989,7 +989,7 @@ static int send_postdata(int fd, unsigned size)
+ 	//bb_error_msg("POST>%d,%d", G.post_rem, size);
+ 	if ((int)size <= 0) {
+ 		if ((int)size < 0 && errno != EAGAIN)
+-			bb_perror_msg_and_die("write error");
++			bb_simple_perror_msg_and_die("write error");
+ 		return 0;
+ 	}
+ 	G.post_rem -= size;
+diff --git a/util-linux/mkfs_vfat.c b/util-linux/mkfs_vfat.c
+index 20a2864e8..43f09e907 100644
+--- a/util-linux/mkfs_vfat.c
++++ b/util-linux/mkfs_vfat.c
+@@ -1499,7 +1499,7 @@ static void exfat_gen_upcase(void *buf)
+ #if EXFAT_SANITY_CHECK
+ 	csum = exfat_csum32_add(0, buf, XF_UPCASE_SIZE);
+ 	if ((char*)p != (char*)buf + XF_UPCASE_SIZE || csum != XF_UPCASE_CSUM)
+-		bb_error_msg_and_die("BUG bad upcase table");
++		bb_simple_error_msg_and_die("BUG bad upcase table");
+ #endif
+ }
+ 

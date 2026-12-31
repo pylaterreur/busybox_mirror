@@ -1,0 +1,954 @@
+From 9e8efe09787b8d88ab9a6a4e84ec1f9bd3c1f292 Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Sun, 27 Dec 2026 16:24:37 +0000
+Subject: [PATCH 1/5] tls: check the RSA CRT result before using it
+
+psRsaCrypt() computes the RSA private key operations of ssl_server,
+the ServerKeyExchange signature and the decryption of the premaster
+secret, with the CRT, and uses the result without checking it. If one
+of the two halves of the computation goes wrong, for example because
+of a hardware fault, the result can reveal the private key. MatrixSSL
+started to verify the signatures it makes in 3.8.3 (CVE-2016-6882),
+after the 3.7.2b code this file comes from, and OpenSSL and BoringSSL
+check the results of their RSA private key operations too.
+
+After the CRT, compute tmp^e mod N and fail unless it is the input, so
+that a wrong result is neither sent nor used. With e = 65537 this adds
+3.5% to the instructions of a 2048-bit signature.
+
+The new testsuite/ssl_server.tests runs ssl_client -e ssl_server with
+a test key, and with the same key with its CRT coefficient off by one,
+where ssl_server must now fail instead of completing the handshake.
+
+function                                             old     new   delta
+psRsaCrypt                                           722     773     +51
+.rodata                                           105108  105148     +40
+------------------------------------------------------------------------------
+(add/remove: 0/0 grow/shrink: 2/0 up/down: 91/0)               Total: 91 bytes
+
+Assisted-by: Claude Code (Claude Opus 5.5)
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ networking/tls_rsa.c       | 11 +++++++
+ testsuite/ssl_server.tests | 59 ++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 70 insertions(+)
+ create mode 100755 testsuite/ssl_server.tests
+
+diff --git a/networking/tls_rsa.c b/networking/tls_rsa.c
+index dc52db35f..daa1bbb1a 100644
+--- a/networking/tls_rsa.c
++++ b/networking/tls_rsa.c
+@@ -127,6 +127,17 @@ int32 psRsaCrypt(psPool_t *pool, const unsigned char *in, uint32 inlen,
+ 				psTraceCrypto("decrypt error: pstm_add tmp \n");
+ 				goto error;
+ 			}
++			/* bbox: check that tmp^e mod N gives the input back.
++			 * If one of the two halves above went wrong (e.g. due to
++			 * a hardware fault), the result can reveal the private key.
++			 */
++			if (pstm_exptmod(pool, &tmp, &key->e, &key->N, &tmpa) != PS_SUCCESS
++			 || pstm_read_unsigned_bin(&tmpb, (unsigned char *)in, inlen) != PS_SUCCESS
++			 || pstm_cmp(&tmpa, &tmpb) != PSTM_EQ
++			) {
++				psTraceCrypto("decrypt error: CRT result check failed\n");
++				goto error;
++			}
+ 		} else {
+ 			if (pstm_exptmod(pool, &tmp, &key->d, &key->N, &tmp) !=
+ 					PS_SUCCESS) {
+diff --git a/testsuite/ssl_server.tests b/testsuite/ssl_server.tests
+new file mode 100755
+index 000000000..0c146174a
+--- /dev/null
++++ b/testsuite/ssl_server.tests
+@@ -0,0 +1,59 @@
++#!/bin/sh
++# Licensed under GPLv2, see file LICENSE in this source tree.
++
++. ./testing.sh
++
++# testing "test name" "command" "expected result" "file input" "stdin"
++
++# A 1024-bit RSA key and a self-signed certificate for it.
++# bad_key is the same key with its CRT coefficient (qInv) increased by one,
++# so that RSA private key operations which use the CRT give wrong results.
++key_start='-----BEGIN RSA PRIVATE KEY-----
++MIICXQIBAAKBgQC3FlBX6rUlcGfrvrVshJzyQTkvG8XV3QoniQndY9jQGgThJFtj
++mCFxVPi+wBI7nY9lFeH953owW79sSgeCDaWg1rkiMR0CCGqr2d16TLHL7yPiIlyf
++Zxc2prmFR3HF4w15kIgwVuI/HrQCvvdnqq5rkohL+n0tSHv8uedIFfS2OwIDAQAB
++AoGBAIgM8M8j/lA/4zlvkel98hKjHRdAkBaIFs+iKc52L9sUOqQDHFY56kAJYH5+
++xA3A25nGVRUUOdxNkUWrDUE7WuOUYKuZZreSYCN2ny0UR0EvlEizz978BS6ZXQJE
++0XYz8rbLnc4Ze9wdQDRtEpravdKULA2vZm4nLVzzy6RkrvWhAkEA29fQwGXuyqo0
++9+5XWuDG7N0XLajnmWLHQrulrX0hsYoLwrJcmIvSUM3TKTpQA8d1GYEQ3IITk9+1
++kqRIE6h4jwJBANUy8aG8ueoBBxcTY1orkuc1G50fca4Zz+PF4Zw/u5wXx2L0E1T7
++yqP9xN4jfiZnjhtXKibE+DOX3JWAZaEYRZUCQQCxZhFZb+elOnvLpVRwTPm4oR/X
++BHj+2SqZuvoSaOsLbK3YyjzWC94GvlAq8JcotYbUscV9aqmJpffLAS34TvYZAkBs
++4Nhvrc8QRzgUu80IVqpuMzwH8PAAZqQ5gWwnfJDWNXqY+WcKBpDFUSsB+wRInqf/
++JHOdWwgaaRq4qtq7+4ZFAkBa30IybZCP6lIhffzDbakr6BwPV1661Q8ox4HdN7Q0'
++key="$key_start
++sDkM++2VEX3XLtQ9zy/Hw8CDYAGg7LrtMussvHbsTy7h
++-----END RSA PRIVATE KEY-----
++"
++bad_key="$key_start
++sDkM++2VEX3XLtQ9zy/Hw8CDYAGg7LrtMussvHbsTy7i
++-----END RSA PRIVATE KEY-----
++"
++cert='-----BEGIN CERTIFICATE-----
++MIIB0DCCATmgAwIBAgIUPbJF5l2EnmmuUrBy/Zj1z+TyKrIwDQYJKoZIhvcNAQEL
++BQAwEjEQMA4GA1UEAwwHYnVzeWJveDAgFw0yNjEyMjcxNjE5NTRaGA8yMTI2MTIw
++MzE2MTk1NFowEjEQMA4GA1UEAwwHYnVzeWJveDCBnzANBgkqhkiG9w0BAQEFAAOB
++jQAwgYkCgYEAtxZQV+q1JXBn6761bISc8kE5LxvF1d0KJ4kJ3WPY0BoE4SRbY5gh
++cVT4vsASO52PZRXh/ed6MFu/bEoHgg2loNa5IjEdAghqq9ndekyxy+8j4iJcn2cX
++Nqa5hUdxxeMNeZCIMFbiPx60Ar73Z6qua5KIS/p9LUh7/LnnSBX0tjsCAwEAAaMh
++MB8wHQYDVR0OBBYEFK1piVPvC5b5K4gVauEZMZjAAKfbMA0GCSqGSIb3DQEBCwUA
++A4GBAEfoguc7Pp4cnywpHrYMy6zwBMgy4Az66RCg+sXAKBeNlguWMQI32S6tzfvk
++CZVI5EGsQDer/t85sLW6tfH8iToQVsL570281k5ElFduAoKPN9QsVD3dJomW1lfL
++QzpiY3o475FrgRtmM74Lf/Yzc5BU/TIFJL50AcC/EtYryydI
++-----END CERTIFICATE-----
++'
++
++optional SSL_CLIENT
++testing "ssl_server" \
++	"ssl_client -e ssl_server -f input echo Hello; echo \$?" \
++	"Hello\n0\n" \
++	"$key$cert" ""
++
++# ssl_server must not send (or use) a wrong RSA result
++testing "ssl_server with a bad RSA CRT coefficient" \
++	"ssl_client -e ssl_server -f input echo Hello 2>/dev/null; echo \$?" \
++	"1\n" \
++	"$bad_key$cert" ""
++SKIP=
++
++exit $FAILCOUNT
+
+From cec3a40b4749307647d5b22ef1ea069b701b18c5 Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Sun, 27 Dec 2026 22:19:55 +0000
+Subject: [PATCH 2/5] tls: check the MAC of received records and the peer's
+ Finished
+
+Once the peer sent ChangeCipherSpec, the TLS code (ssl_client, wget,
+ssl_server and uhttpd's HTTPS) does not check what it receives: the
+AES-GCM tag is not computed (its check is commented out in
+tls_aesgcm_decrypt()), neither the HMAC nor the padding of AES-CBC
+records are checked, and the verify_data of the peer's Finished is not
+compared (the TODO in get_finished()). So records can be changed in
+transit. AES-GCM encrypts with a stream cipher: a changed bit of the
+ciphertext is the same bit changed in the plaintext. With AES-CBC, a
+change in the IV changes the first plaintext block the same way. And
+handshake messages can be changed as long as the keys do not change,
+a ClientHello without the renegotiation SCSV for example: the Finished
+messages, which would show it, are not checked.
+
+For AES-GCM, compute the tag of a received record and compare it before
+decrypting. Its GHASH key is the one of the peer's write key (tls->H is
+the one of ours), and the additional data has the sequence number of
+the received records, which are now counted.
+
+For AES-CBC, check the padding and the MAC as RFC 5246 6.2.3.2 says,
+in the same time whether the padding is correct or not: else the time
+tells the padding, which is enough to decrypt records (Lucky Thirteen).
+As OpenSSL's ssl3_cbc_digest_record() does, the inner hash goes over
+all the blocks which can hold the end of the content, one by one, and
+keeps the state after the block where the content ends. The MAC is
+compared at all places where it can be. A bad padding is taken as
+0 bytes long.
+
+A record with a bad tag, MAC or padding gets a fatal bad_record_mac
+alert (RFC 5246 7.2.2), as do records too short for their cipher. With
+AES-CBC and SHA256, IV + 32 bytes is too short now: the MAC and
+padding_length do not fit. So "encrypted data too short" can no longer
+happen. The alert is encrypted once we sent ChangeCipherSpec, and
+written with twrite() before the error longjmps (uhttpd) or dies.
+
+The verify_data of a Finished is computed from a copy of the handshake
+hash, which now goes on with our own Finished: the server's Finished is
+over the client's. A wrong one gets a decrypt_error alert.
+
+tls.h defined memcmpct() as memcmp(), which is not constant time. It
+was not used: remove it.
+
+The new tests change records between ssl_client and ssl_server: a byte
+of the data, of the MAC, of the ClientHello and of the Certificate.
+
+function                                             old     new   delta
+tls_mac_diff                                           -     585    +585
+tls_xread_record                                     902    1246    +344
+calc_verify_data                                       -     143    +143
+get_finished                                          51     176    +125
+tls_alert_die                                          -      86     +86
+initialize_aes_keys                                  126     158     +32
+tls_handshake_server_step                           1911    1919      +8
+tls_handshake                                       1872    1880      +8
+twrite_encrypted                                     608     611      +3
+.rodata                                           105212  105173     -39
+send_finished                                        141      71     -70
+------------------------------------------------------------------------------
+(add/remove: 3/0 grow/shrink: 6/2 up/down: 1334/-109)        Total: 1225 bytes
+
+Assisted-by: Claude Code (Claude Opus 5.5)
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ include/libbb.h            |   3 +-
+ networking/tls.c           | 291 +++++++++++++++++++++++++++++--------
+ networking/tls.h           |   2 -
+ testsuite/ssl_server.tests |  57 ++++++++
+ 4 files changed, 289 insertions(+), 64 deletions(-)
+
+diff --git a/include/libbb.h b/include/libbb.h
+index 1c9655381..203dbb16b 100644
+--- a/include/libbb.h
++++ b/include/libbb.h
+@@ -1162,7 +1162,7 @@ typedef struct tls_state {
+ 	//   number MUST be set to zero whenever a connection state is made the
+ 	//   active state.  Sequence numbers are of type uint64 and may not
+ 	//   exceed 2^64-1.
+-	/*uint64_t read_seq64_be;*/
++	uint64_t read_seq64_be;
+ 	uint64_t write_seq64_be;
+ 
+ 	uint8_t *our_write_MAC_key;
+@@ -1181,6 +1181,7 @@ typedef struct tls_state {
+ 	struct tls_aes aes_encrypt;
+ 	struct tls_aes aes_decrypt;
+ 	uint8_t H[16]; //used by AES_GCM
++	uint8_t peer_H[16]; //used by AES_GCM to check received records
+ 
+ #if TLS_SERVER
+ 	/* For ECDHE: server's ephemeral EC private key */
+diff --git a/networking/tls.c b/networking/tls.c
+index a24c87cb8..85e76629a 100644
+--- a/networking/tls.c
++++ b/networking/tls.c
+@@ -316,6 +316,7 @@ enum {
+ 	 * Server: we chose x25519 based on client's supported_groups (else P256) */
+ 	USE_EC_CURVE_X25519    = 1 << 4,
+ 	ENCRYPTION_AESGCM      = 1 << 5, // else AES-SHA (or NULL-SHA if ALLOW_RSA_NULL_SHA256=1)
++	ENCRYPTED_WRITES       = 1 << 6, // we sent ChangeCipherSpec
+ };
+ 
+ #if TLS_SERVER
+@@ -1074,12 +1075,12 @@ static void twrite_encrypted(tls_state_t *tls, unsigned size, unsigned type)
+ 	twrite_encrypted_aesgcm(tls, size, type);
+ }
+ 
+-static void twrite_handshake_record(tls_state_t *tls, unsigned size)
++static void twrite_record(tls_state_t *tls, unsigned size, unsigned type)
+ {
+ 	uint8_t *buf = tls->outbuf + OUTBUF_PFX;
+ 	struct record_hdr *xhdr = (void*)(buf - RECHDR_LEN);
+ 
+-	xhdr->type = RECORD_TYPE_HANDSHAKE;
++	xhdr->type = type;
+ 	xhdr->proto_maj = TLS_MAJ;
+ 	xhdr->proto_min = TLS_MIN;
+ 	xhdr->len16_hi = size >> 8;
+@@ -1089,10 +1090,24 @@ static void twrite_handshake_record(tls_state_t *tls, unsigned size)
+ 	dbg("wrote %u bytes", (int)RECHDR_LEN + size);
+ }
+ 
++/* Send a fatal alert (after the caller printed why) and die */
++static void NORETURN tls_alert_die(tls_state_t *tls, unsigned code)
++{
++	uint8_t *buf = tls_get_outbuf(tls, 2);
++
++	buf[0] = 2; /* fatal */
++	buf[1] = code;
++	if (tls->flags & ENCRYPTED_WRITES)
++		twrite_encrypted(tls, 2, RECORD_TYPE_ALERT);
++	else
++		twrite_record(tls, 2, RECORD_TYPE_ALERT);
++	tls_die();
++}
++
+ static void twrite_and_update_handshake_hash(tls_state_t *tls, unsigned size)
+ {
+ 	uint8_t *buf;
+-	twrite_handshake_record(tls, size);
++	twrite_record(tls, size, RECORD_TYPE_HANDSHAKE);
+ 	/* Handshake hash does not include record headers */
+ 	buf = tls->outbuf + OUTBUF_PFX;
+ 	hash_handshake(tls, ">> hash:%s", buf, size);
+@@ -1160,28 +1175,150 @@ static const char *alert_text(int code)
+ 	return itoa(code);
+ }
+ 
++/* For data whose value must not show in the timing: no branches and no
++ * memory accesses which depend on it. Results are all ones for true and 0
++ * for false. ct_lt() needs a and b below 2^31.
++ */
++static ALWAYS_INLINE unsigned ct_lt(unsigned a, unsigned b)
++{
++	return 0 - ((a - b) >> (sizeof(unsigned) * 8 - 1));
++}
++static ALWAYS_INLINE unsigned ct_is_zero(unsigned x)
++{
++	return 0 - ((~x & (x - 1)) >> (sizeof(unsigned) * 8 - 1));
++}
++#define ct_eq(a, b) ct_is_zero((a) ^ (b))
++
++/* Like memcmp() != 0, in a time which depends only on len */
++static unsigned memcmp_ct(const uint8_t *a, const uint8_t *b, unsigned len)
++{
++	unsigned diff = 0;
++	while (len != 0) {
++		len--;
++		diff |= a[len] ^ b[len];
++	}
++	return diff;
++}
++
++static void NORETURN bad_record_mac_die(tls_state_t *tls)
++{
++	bb_simple_error_msg("bad record MAC");
++	tls_alert_die(tls, 20); /* bad_record_mac */
++}
++
++/* Return 0 if p[len..len+MAC_size) is the MAC of the received record
++ * whose content is p[0..len). With CBC, len depends on the padding,
++ * which must not show in the timing (Lucky Thirteen): the caller gives
++ * bounds min_len <= len <= max_len, and this hashes and reads the same
++ * bytes for any len in them. As OpenSSL's ssl3_cbc_digest_record(), it
++ * hashes the blocks which can hold the end of the content one by one,
++ * and keeps the hash state after the block where the content ends.
++ */
++static unsigned tls_mac_diff(tls_state_t *tls, uint8_t *p,
++		unsigned len, unsigned min_len, unsigned max_len)
++{
++	hmac_ctx_t ctx;
++	md5sha_ctx_t *c;
++	uint32_t inner[TLS_MAX_MAC_SIZE / 4];
++	uint32_t mac[TLS_MAX_MAC_SIZE / 4];
++	uint8_t hdr[8 + RECHDR_LEN];
++	unsigned mac_size = TLS_MAC_SIZE(tls);
++	unsigned i, j, k, end, final, diff;
++
++	/* MAC(MAC_read_key, seq_num + type + version + length + content) */
++	move_to_unaligned64(hdr, tls->read_seq64_be);
++	hdr[8] = tls->inbuf[0];
++	hdr[9] = TLS_MAJ;
++	hdr[10] = TLS_MIN;
++	hdr[11] = len >> 8;
++	hdr[12] = len;
++	hmac_begin(&ctx, tls->peer_write_MAC_key, mac_size,
++			(ENABLE_FEATURE_TLS_SHA1 && mac_size == SHA1_OUTSIZE)
++				? sha1_begin
++				: sha256_begin
++	);
++	/* c has hashed the 64 bytes of key^ipad. Next are hdr, the content,
++	 * 0x80, zeros, and the bit count of all this in the last 8 bytes of
++	 * the block (13 + len + 8) / 64. hdr and the blocks which are content
++	 * for any len are hashed normally, the others byte by byte.
++	 */
++	c = &ctx.hashed_key_xor_ipad;
++	md5sha_hash(c, hdr, sizeof(hdr));
++	j = (sizeof(hdr) + min_len) & ~63;
++	if (j != 0)
++		md5sha_hash(c, p, j - sizeof(hdr));
++	else
++		j = sizeof(hdr);
++	len += sizeof(hdr); /* where 0x80 goes */
++	final = (len + 8) / 64;
++	end = ((sizeof(hdr) + max_len + 8) | 63) + 1;
++	memset(inner, 0, sizeof(inner));
++	for (; j < end; j++) {
++		unsigned is_final = ct_eq(j / 64, final);
++		unsigned b = 0;
++		if (j - sizeof(hdr) < max_len)
++			b = p[j - sizeof(hdr)];
++		b &= ct_lt(j, len);
++		b |= 0x80 & ct_eq(j, len);
++		if ((j & 63) >= 60) /* the bit count is < 2^32 */
++			b |= (((64 + len) * 8) >> ((63 - (j & 63)) * 8)) & is_final;
++		c->wbuffer[j & 63] = b;
++		if ((j & 63) == 63) {
++			c->process_block(c);
++			for (i = 0; i < mac_size / 4; i++)
++				inner[i] |= c->hash[i] & is_final;
++		}
++	}
++	for (i = 0; i < mac_size / 4; i++)
++		inner[i] = SWAP_BE32(inner[i]);
++	md5sha_hash(&ctx.hashed_key_xor_opad, inner, mac_size);
++	sha_end(&ctx.hashed_key_xor_opad, mac);
++	len -= sizeof(hdr);
++
++	/* Compare it with the received MAC at all places where it can be */
++	diff = 0;
++	for (i = min_len; i <= max_len; i++) {
++		uint32_t d = 0;
++		for (k = 0; k < mac_size / 4; k++) {
++			uint32_t v;
++			memcpy(&v, p + i + k * 4, 4);
++			d |= v ^ mac[k];
++		}
++		diff |= d & ct_eq(i, len);
++	}
++	return diff;
++}
++
+ static void tls_aesgcm_decrypt(tls_state_t *tls, uint8_t *buf, int size)
+ {
+ #define COUNTER(v) (*(uint32_t*)(v + 12))
+ 
+-	//uint8_t aad[13 + 3] ALIGNED_long; /* +3 creates [16] buffer, simplifying GHASH() */
++	uint8_t aad[13 + 3] ALIGNED_long; /* +3 creates [16] buffer, simplifying GHASH() */
+ 	uint8_t nonce[12 + 4] ALIGNED_long; /* +4 creates space for AES block counter */
+ 	uint8_t scratch[AES_BLOCK_SIZE] ALIGNED_long; //[16]
+-	//uint8_t authtag[AES_BLOCK_SIZE] ALIGNED_long; //[16]
++	uint8_t authtag[AES_BLOCK_SIZE] ALIGNED_long; //[16]
+ 	unsigned remaining;
+ 	unsigned cnt;
+ 
+-	//memcpy(aad, buf, 8);
+-	//aad[8] = type;
+-	//aad[9] = TLS_MAJ;
+-	//aad[10] = TLS_MIN;
+-	//aad[11] = size >> 8;
+-	///* set aad[12], and clear aad[13..15] */
+-	//COUNTER(aad) = SWAP_LE32(size & 0xff);
++	move_to_unaligned64(aad, tls->read_seq64_be);
++	aad[8] = tls->inbuf[0]; /* type */
++	aad[9] = TLS_MAJ;
++	aad[10] = TLS_MIN;
++	aad[11] = size >> 8;
++	/* set aad[12], and clear aad[13..15] */
++	COUNTER(aad) = SWAP_LE32(size & 0xff);
+ 
+ 	memcpy(nonce,     tls->peer_write_IV, 4);
+ 	memcpy(nonce + 4, buf, 8);
+ 
++	/* Check the tag, which is over the ciphertext, before decrypting */
++	aesgcm_GHASH(tls->peer_H, aad, buf + 8, size, authtag);
++	COUNTER(nonce) = htonl(1);
++	aes_encrypt_one_block(&tls->aes_decrypt, nonce, scratch);
++	xorbuf_aligned_AES_BLOCK_SIZE(authtag, scratch);
++	if (memcmp_ct(authtag, buf + 8 + size, sizeof(authtag)) != 0)
++		bad_record_mac_die(tls);
++
+ 	cnt = 1;
+ 	remaining = size;
+ 	while (remaining != 0) {
+@@ -1195,13 +1332,6 @@ static void tls_aesgcm_decrypt(tls_state_t *tls, uint8_t *buf, int size)
+ 		buf += n;
+ 		remaining -= n;
+ 	}
+-
+-	//aesgcm_GHASH(tls->H, aad, tls->inbuf + RECHDR_LEN, size, authtag);
+-	//COUNTER(nonce) = htonl(1);
+-	//aes_encrypt_one_block(&tls->aes_encrypt, nonce, scratch);
+-	//xorbuf_aligned_AES_BLOCK_SIZE(authtag, scratch);
+-
+-	//memcmp(buf, authtag, sizeof(authtag)) || DIE("HASH DOES NOT MATCH!");
+ #undef COUNTER
+ }
+ 
+@@ -1262,24 +1392,28 @@ static int tls_process_buffered_record(tls_state_t *tls, const char *expected)
+ 
+ 	/* Needs to be decrypted? */
+ 	if (tls->min_encrypted_len_on_read != 0) {
+-		if (sz < (int)tls->min_encrypted_len_on_read)
+-			tls_error_msg_and_die("bad encrypted len:%u", sz);
++		uint8_t *p = tls->inbuf + RECHDR_LEN;
++
++		if (sz < (int)tls->min_encrypted_len_on_read) {
++ bad_len:
++			bb_error_msg("bad encrypted len:%u", sz);
++			tls_alert_die(tls, 20); /* bad_record_mac */
++		}
+ 
+ 		if (tls->flags & ENCRYPTION_AESGCM) {
+ 			/* AESGCM */
+-			uint8_t *p = tls->inbuf + RECHDR_LEN;
+-
+ 			sz -= 8 + AES_BLOCK_SIZE; /* we will overwrite nonce, drop hash */
+ 			tls_aesgcm_decrypt(tls, p, sz);
+ 			dbg("encrypted size:%u", sz);
+ 		} else
+-		if (tls->min_encrypted_len_on_read > TLS_MAC_SIZE(tls)) {
++		if (!ALLOW_RSA_NULL_SHA256
++		 || tls->min_encrypted_len_on_read > TLS_MAC_SIZE(tls)
++		) {
+ 			/* AES+SHA */
+-			uint8_t *p = tls->inbuf + RECHDR_LEN;
+-			int padding_len;
++			unsigned max_len, pad, good, i;
+ 
+ 			if (sz & (AES_BLOCK_SIZE-1))
+-				tls_error_msg_and_die("bad encrypted len:%u", sz);
++				goto bad_len;
+ 
+ 			/* Decrypt content+MAC+padding, moving it over IV in the process */
+ 			sz -= AES_BLOCK_SIZE; /* we will overwrite IV now */
+@@ -1289,18 +1423,35 @@ static int tls_process_buffered_record(tls_state_t *tls, const char *expected)
+ 				p + AES_BLOCK_SIZE, sz, /* ciphertext */
+ 				p /* plaintext */
+ 			);
+-			padding_len = p[sz - 1];
+-			dbg("encrypted size:%u type:0x%02x padding_length:0x%02x", sz, p[0], padding_len);
+-			padding_len++;
+-			sz -= TLS_MAC_SIZE(tls) + padding_len; /* drop MAC and padding */
++			/* The last byte is padding_length, and so are the
++			 * padding_length bytes before it. RFC 5246 6.2.3.2:
++			 * "implementations MUST ensure that record processing
++			 * time is essentially the same whether or not the
++			 * padding is correct": check it and the MAC in the same
++			 * time for any padding, taking a bad one as 0.
++			 * sz > MAC_size: see min_encrypted_len_on_read.
++			 */
++			max_len = sz - 1 - TLS_MAC_SIZE(tls);
++			pad = p[sz - 1];
++			good = ~ct_lt(max_len, pad);
++			for (i = 1; i < 256 && i < sz; i++)
++				good &= ~(ct_lt(i - 1, pad) & (p[sz - 1 - i] ^ pad));
++			good = ct_is_zero(~good);
++			pad &= good;
++			sz = max_len - pad; /* drop MAC and padding */
++			good &= ct_is_zero(tls_mac_diff(tls, p, sz,
++					max_len > 255 ? max_len - 255 : 0, max_len));
++			if (!good)
++				bad_record_mac_die(tls);
++			dbg("encrypted size:%u type:0x%02x padding_length:0x%02x", sz, p[0], pad);
+ 		} else {
+-			/* if nonzero, then it's TLS_RSA_WITH_NULL_SHA256: drop MAC */
+-			/* else: no encryption yet on input, subtract zero = NOP */
++			/* TLS_RSA_WITH_NULL_SHA256: check and drop MAC */
+ 			sz -= tls->min_encrypted_len_on_read;
++			if (tls_mac_diff(tls, p, sz, sz, sz) != 0)
++				bad_record_mac_die(tls);
+ 		}
++		tls->read_seq64_be = SWAP_BE64(1 + SWAP_BE64(tls->read_seq64_be));
+ 	}
+-	if (sz < 0)
+-		tls_simple_error_msg_and_die("encrypted data too short");
+ 
+ 	//dump_hex("<< %s", tls->inbuf, RECHDR_LEN + sz);
+ 
+@@ -2182,6 +2333,7 @@ static void initialize_aes_keys(tls_state_t *tls)
+ 	if (1) { //if AESGCM
+ 		memset(iv, 0, AES_BLOCK_SIZE);
+ 		aes_encrypt_one_block(&tls->aes_encrypt, iv, tls->H);
++		aes_encrypt_one_block(&tls->aes_decrypt, iv, tls->peer_H);
+ 	}
+ }
+ 
+@@ -2293,6 +2445,7 @@ static void send_change_cipher_spec(tls_state_t *tls)
+ {
+ 	dbg(">> CHANGE_CIPHER_SPEC");
+ 	twrite(tls, rec_CHANGE_CIPHER_SPEC, sizeof(rec_CHANGE_CIPHER_SPEC));
++	tls->flags |= ENCRYPTED_WRITES;
+ }
+ 
+ // 7.4.9.  Finished
+@@ -2332,31 +2485,41 @@ static void send_change_cipher_spec(tls_state_t *tls)
+ // suite.  Any cipher suite which does not explicitly specify
+ // verify_data_length has a verify_data_length equal to 12.  This
+ // includes all existing cipher suites.
+-static void send_finished(tls_state_t *tls, const char *msg_to_encrypt)
++enum { VERIFY_DATA_LEN = 12 };
++static void calc_verify_data(tls_state_t *tls, uint8_t *verify_data, const char *label)
+ {
+-	struct finished {
+-		uint8_t type;
+-		uint8_t len24_hi, len24_mid, len24_lo;
+-		uint8_t prf_result[12];
+-	};
+-	struct finished *record;
++	/* Finish a copy of the handshake hash: the server's Finished
++	 * is also over the client's one */
++	md5sha_ctx_t ctx = tls->hsd->handshake_hash_ctx; /* struct copy */
+ 	uint8_t handshake_hash[TLS_MAX_MAC_SIZE];
+ 	unsigned len;
+ 
+-	record = get_outbuf_fill_handshake_record(tls, HANDSHAKE_FINISHED, sizeof(*record));
+-
+-	len = sha_end(&tls->hsd->handshake_hash_ctx, handshake_hash);
++	len = sha_end(&ctx, handshake_hash);
+ 
+ 	prf_hmac_sha256(/*tls,*/
+-		record->prf_result, sizeof(record->prf_result),
++		verify_data, VERIFY_DATA_LEN,
+ 		tls->hsd->master_secret, sizeof(tls->hsd->master_secret),
+-		msg_to_encrypt,
++		label,
+ 		handshake_hash, len
+ 	);
+ 	dump_hex("from secret: %s", tls->hsd->master_secret, sizeof(tls->hsd->master_secret));
+-	dump_hex("from labelSeed: %s", msg_to_encrypt, strlen(msg_to_encrypt));
++	dump_hex("from labelSeed: %s", label, strlen(label));
+ 	dump_hex("handshake_hash: %s", handshake_hash, sizeof(handshake_hash));
+-	dump_hex("=> digest: %s", record->prf_result, sizeof(record->prf_result));
++	dump_hex("=> digest: %s", verify_data, VERIFY_DATA_LEN);
++}
++
++static void send_finished(tls_state_t *tls, const char *label)
++{
++	struct finished {
++		uint8_t type;
++		uint8_t len24_hi, len24_mid, len24_lo;
++		uint8_t prf_result[VERIFY_DATA_LEN];
++	};
++	struct finished *record;
++
++	record = get_outbuf_fill_handshake_record(tls, HANDSHAKE_FINISHED, sizeof(*record));
++	calc_verify_data(tls, record->prf_result, label);
++	hash_handshake(tls, ">> hash:%s", record, sizeof(*record));
+ 
+ 	dbg(">> FINISHED");
+ 	twrite_encrypted(tls, sizeof(*record), RECORD_TYPE_HANDSHAKE);
+@@ -2382,9 +2545,9 @@ static int get_change_cipher_spec(tls_state_t *tls)
+ 		tls->min_encrypted_len_on_read = tls->MAC_size;
+ 	} else
+ 	if (!(tls->flags & ENCRYPTION_AESGCM)) {
+-		unsigned mac_blocks = (unsigned)(TLS_MAC_SIZE(tls) + AES_BLOCK_SIZE-1) / AES_BLOCK_SIZE;
++		unsigned mac_blocks = (unsigned)(TLS_MAC_SIZE(tls) + AES_BLOCK_SIZE) / AES_BLOCK_SIZE;
+ 		/* all incoming packets now should be encrypted and have
+-		 * at least IV + (MAC padded to blocksize):
++		 * at least IV + (MAC and padding_length padded to blocksize):
+ 		 */
+ 		tls->min_encrypted_len_on_read = AES_BLOCK_SIZE + (mac_blocks * AES_BLOCK_SIZE);
+ 	} else {
+@@ -2395,21 +2558,27 @@ static int get_change_cipher_spec(tls_state_t *tls)
+ }
+ 
+ /* Receive encrypted Finished message */
+-static int get_finished(tls_state_t *tls, const char *expected)
++static int get_finished(tls_state_t *tls, const char *label)
+ {
++	uint8_t finished[4 + VERIFY_DATA_LEN];
+ 	int len;
+ 
+-	len = tls_xread_record(tls, expected);
++	/* verify_data is over the handshake messages before this Finished,
++	 * which tls_xread_record() adds to the hash */
++	fill_handshake_record_hdr(finished, HANDSHAKE_FINISHED, sizeof(finished));
++	calc_verify_data(tls, finished + 4, label);
++
++	len = tls_xread_record(tls, label);
+ 	if (len < 0)
+ 		return len; /* async mode only: WANT_READ or clean EOF */
+-	if (len < 4 || tls->inbuf[RECHDR_LEN] != HANDSHAKE_FINISHED)
+-		bad_record_die(tls, expected, len);
++	if (len != sizeof(finished) || tls->inbuf[0] != RECORD_TYPE_HANDSHAKE)
++		bad_record_die(tls, label, len);
+ 	dbg("<< FINISHED");
+ 
+-	/* TODO: Verify the Finished message contents */
+-	/* The Finished message contains verify_data which is:
+-	 * PRF(master_secret, "client finished"/"server finished", SHA256(handshake_messages))
+-	 */
++	if (memcmp_ct(tls->inbuf + RECHDR_LEN, finished, sizeof(finished)) != 0) {
++		bb_error_msg("bad %s", label);
++		tls_alert_die(tls, 51); /* decrypt_error */
++	}
+ 	return 0;
+ }
+ 
+@@ -2512,7 +2681,7 @@ void FAST_FUNC tls_handshake(tls_state_t *tls, const char *sni)
+ 	get_change_cipher_spec(tls);
+ 
+ 	/* Get (encrypted) FINISHED from the server */
+-	get_finished(tls, "'server finished'");
++	get_finished(tls, "server finished");
+ 
+ 	/* application data can be sent/received */
+ 
+@@ -3563,7 +3732,7 @@ int FAST_FUNC tls_handshake_server_step(tls_state_t *tls)
+ 		/* FALLTHRU */
+ 	case 4: // receive Finished, send ChangeCipherSpec + Finished
+ 		// Get (encrypted) FINISHED from the client
+-		r = get_finished(tls, "'client finished'");
++		r = get_finished(tls, "client finished");
+ 		if (r < 0)
+ 			return r; // TLS_WANT_READ or TLS_EOF
+ 		send_change_cipher_spec(tls);
+diff --git a/networking/tls.h b/networking/tls.h
+index 7f5dbe431..ec85de512 100644
+--- a/networking/tls.h
++++ b/networking/tls.h
+@@ -96,8 +96,6 @@ void tls_get_random(void *buf, unsigned len) FAST_FUNC;
+ 
+ /* Secure zerofill */
+ #define memset_s(A,B,C,D) memset((A),(C),(D))
+-/* Constant time memory comparison */
+-#define memcmpct(s1, s2, len) memcmp((s1), (s2), (len))
+ #undef  min
+ #define min(x, y) ((x) < (y) ? (x) : (y))
+ 
+diff --git a/testsuite/ssl_server.tests b/testsuite/ssl_server.tests
+index 0c146174a..463cd2f7e 100755
+--- a/testsuite/ssl_server.tests
++++ b/testsuite/ssl_server.tests
+@@ -54,6 +54,63 @@ testing "ssl_server with a bad RSA CRT coefficient" \
+ 	"ssl_client -e ssl_server -f input echo Hello 2>/dev/null; echo \$?" \
+ 	"1\n" \
+ 	"$bad_key$cert" ""
++
++# A man in the middle: "sh tamper.sh REC OFS" copies the TLS records of
++# stdin to stdout, with the byte OFS of the body of the RECth record XORed
++# with 1 (OFS < 0: from the end).
++cat >tamper.sh <<'EOF'
++rec=$1 ofs=$2 n=0
++while set -- $(dd bs=1 count=5 2>/dev/null | od -b); [ $# = 7 ]; do
++	printf "\\$2\\$3\\$4\\$5\\$6"
++	len=$((0$5 * 256 + 0$6))
++	n=$((n + 1))
++	if [ $n = $rec ]; then
++		[ $ofs -lt 0 ] && ofs=$((len + ofs))
++		dd bs=1 count=$ofs 2>/dev/null
++		set -- $(dd bs=1 count=1 2>/dev/null | od -b)
++		printf "\\$(printf %o $((0$2 ^ 1)))"
++		len=$((len - ofs - 1))
++	fi
++	dd bs=1 count=$len 2>/dev/null
++done
++EOF
++rm -f tamper.fifo; mkfifo tamper.fifo
++# "sh -c "$c2s" REC OFS": ssl_client's records go through tamper.sh to
++# ssl_server, and no shell keeps the pipe from ssl_server to ssl_client
++# open. "sh -c "$s2c" REC OFS": ssl_server's records go through tamper.sh
++# to ssl_client, and cat reads what ssl_client sends after ssl_server exited.
++c2s='exec 3<&0; sh tamper.sh $0 $1 <&3 >tamper.fifo 3<&- & exec ssl_server -f input head -n1 <tamper.fifo 3<&-'
++s2c='ssl_server -f input echo Hello 2>/dev/null | sh tamper.sh $0 $1; exec cat >/dev/null'
++# ssl_server chooses an ECDHE_RSA CBC cipher suite with ssl_client. The
++# client sends ClientHello, ClientKeyExchange, ChangeCipherSpec, Finished
++# and the data, the server ServerHello, Certificate, ServerKeyExchange,
++# ServerHelloDone, ChangeCipherSpec, Finished and the data. A change in
++# the IV changes the same bit in the first plaintext block: "Hello\n" and
++# the first bytes of the MAC. A changed record must get a bad_record_mac
++# alert, a Finished over a changed handshake message a decrypt_error one.
++testing "ssl_server rejects a changed record" \
++	"ssl_client -e sh -c '$c2s' 5 0 2>&1; echo \$?" \
++	"ssl_server: bad record MAC\nssl_client: TLS error from peer (alert code 20): bad MAC\n1\n" \
++	"$key$cert" "Hello\n"
++testing "ssl_server rejects a record with a changed MAC" \
++	"ssl_client -e sh -c '$c2s' 5 6 2>&1; echo \$?" \
++	"ssl_server: bad record MAC\nssl_client: TLS error from peer (alert code 20): bad MAC\n1\n" \
++	"$key$cert" "Hello\n"
++testing "ssl_client rejects a changed record" \
++	"ssl_client -e sh -c '$s2c' 7 0 2>&1; echo \$?" \
++	"ssl_client: bad record MAC\n1\n" \
++	"$key$cert" ""
++# The ClientHello without its renegotiation SCSV (00 ff -> 00 fe)
++testing "ssl_server rejects a Finished over a changed ClientHello" \
++	"ssl_client -e sh -c '$c2s' 1 42 2>&1; echo \$?" \
++	"ssl_server: bad client finished\nssl_client: TLS error from peer (alert code 51): decrypt error\n1\n" \
++	"$key$cert" "Hello\n"
++# The last byte of the signature of the certificate, which is not checked
++testing "ssl_server rejects a Finished over a changed Certificate" \
++	"ssl_client -e sh -c '$s2c' 2 -1 2>&1; echo \$?" \
++	"ssl_client: TLS error from peer (alert code 51): decrypt error\n1\n" \
++	"$key$cert" ""
++rm -f tamper.sh tamper.fifo
+ SKIP=
+ 
+ exit $FAILCOUNT
+
+From 3800dcec0011c101556b7814d76a58ad427fa8bf Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Thu, 31 Dec 2026 01:02:35 +0000
+Subject: [PATCH 3/5] tls: client: fail if the server does not send its
+ Finished
+
+tls_handshake() ignored the results of get_change_cipher_spec() and
+get_finished(). Since 5b7ec751d "tls: async (non-blocking) server core"
+they return TLS_EOF for a close_notify alert and for a closed
+connection, where tls_xread_record() used to return 0 and the handshake
+failed. So a server which does not have the keys could send close_notify
+alerts in the clear instead of ChangeCipherSpec and Finished, and then
+data in the clear: ssl_client and wget accepted it. And a connection
+which was closed at this point looked like a complete handshake:
+ssl_client exited with 0.
+
+Fail in these cases, as before 5b7ec751d. No release has this bug.
+
+The new tests give ssl_client a server's messages up to ServerHelloDone,
+followed by close_notify alerts and data in the clear, by nothing, and
+by ChangeCipherSpec only.
+
+function                                             old     new   delta
+tls_handshake                                       1880    1902     +22
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GwUvhmzgfkiZ6vo4uGyesN
+---
+ networking/tls.c           | 12 ++++++++----
+ testsuite/ssl_server.tests | 27 +++++++++++++++++++++++++++
+ 2 files changed, 35 insertions(+), 4 deletions(-)
+
+diff --git a/networking/tls.c b/networking/tls.c
+index 85e76629a..c5214c070 100644
+--- a/networking/tls.c
++++ b/networking/tls.c
+@@ -2678,10 +2678,14 @@ void FAST_FUNC tls_handshake(tls_state_t *tls, const char *sni)
+ 
+ 	send_finished(tls, "client finished");
+ 
+-	get_change_cipher_spec(tls);
+-
+-	/* Get (encrypted) FINISHED from the server */
+-	get_finished(tls, "server finished");
++	/* Get CHANGE_CIPHER_SPEC and (encrypted) FINISHED from the server.
++	 * EOF instead of them is an error: it did not show that it has the keys.
++	 */
++	if (get_change_cipher_spec(tls) < 0
++	 || get_finished(tls, "server finished") < 0
++	) {
++		bad_record_die(tls, "server finished", 0);
++	}
+ 
+ 	/* application data can be sent/received */
+ 
+diff --git a/testsuite/ssl_server.tests b/testsuite/ssl_server.tests
+index 463cd2f7e..29261e555 100755
+--- a/testsuite/ssl_server.tests
++++ b/testsuite/ssl_server.tests
+@@ -111,6 +111,33 @@ testing "ssl_server rejects a Finished over a changed Certificate" \
+ 	"ssl_client: TLS error from peer (alert code 51): decrypt error\n1\n" \
+ 	"$key$cert" ""
+ rm -f tamper.sh tamper.fifo
++
++# A server which does not show that it has the keys: it sends ServerHello
++# (TLS_RSA_WITH_AES_128_GCM_SHA256), Certificate (with a made-up RSA key,
++# and only what ssl_client parses), ServerHelloDone, and then $2 instead of
++# ChangeCipherSpec and Finished. ssl_client must not take this for a
++# finished handshake.
++no_finished_test() {
++	testing "ssl_client rejects $1 instead of the server's Finished" \
++		"ssl_client -e sh -c 'cat input; exec cat >/dev/null' 2>&1; echo \$?" \
++		"ssl_client: got bad TLS record (len:0) while expecting server finished\n1\n" \
++		"$(echo "
++		16030300 2a 02 000026 0303
++		0000000000000000000000000000000000000000000000000000000000000000
++		00 009c 00
++		16030300 77 0b 000073 000070 00006d
++		306b 3069 020101 3000 3000 3000 3000
++		305c 300d06092a864886f70d0101010500 034b00 3048 0241
++		00c5898759b80143bcba40f8e3bf9028ba6a2b86d4c1b5ed033179d1ec9fc5580c
++		6c5283c5f90fdfd42e889336b7e105f2711d29c88bf85629d46679d5a4b8575b
++		0203010001
++		16030300 04 0e 000000
++		$2" | tr -d ' \t\n' | sed 's/../\\x&/g')" ""
++}
++no_finished_test "close_notify and data in the clear" \
++	"15030300 02 0100 15030300 02 0100 17030300 06 48656c6c6f0a"
++no_finished_test "EOF" ""
++no_finished_test "ChangeCipherSpec and EOF" "14030300 01 01"
+ SKIP=
+ 
+ exit $FAILCOUNT
+
+From 4b649d92cbfd90c2fee07a2314ddf0204f69395d Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Thu, 31 Dec 2026 06:46:29 +0000
+Subject: [PATCH 4/5] tls: don't let the compiler make branches of
+ constant-time masks
+
+ct_lt() and ct_is_zero() return 0 or ~0. A compiler which sees that can
+use a branch, or a choice between two addresses, instead of "x & mask".
+clang does: with -Oz, which the build uses, clang 20 to 22 branch in
+tls_mac_diff() on whether a block is the last one of the content, which
+depends on the padding, and then test the padding and the MAC one after
+the other. So the time to reject a record could tell a wrong padding
+from a wrong MAC, which these functions are there to prevent (Lucky
+Thirteen). gcc 11 to 16 don't do this.
+
+Hide the value with an empty asm() after the shift which makes the
+mask, and also before it: clang recognizes the comparison in the
+expression as well, and makes a branch of it for CPUs which have no
+instruction for it, such as 32-bit PowerPC.
+
+function                                             old     new   delta
+tls_mac_diff                                         585     593      +8
+tls_xread_record                                    1246    1252      +6
+------------------------------------------------------------------------------
+(add/remove: 0/0 grow/shrink: 2/0 up/down: 14/0)               Total: 14 bytes
+
+Assisted-by: Claude Code (Claude Opus 5.6)
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ networking/tls.c | 11 +++++++++--
+ networking/tls.h |  6 ++++++
+ 2 files changed, 15 insertions(+), 2 deletions(-)
+
+diff --git a/networking/tls.c b/networking/tls.c
+index c5214c070..e6d9d06e5 100644
+--- a/networking/tls.c
++++ b/networking/tls.c
+@@ -1179,13 +1179,20 @@ static const char *alert_text(int code)
+  * memory accesses which depend on it. Results are all ones for true and 0
+  * for false. ct_lt() needs a and b below 2^31.
+  */
++static ALWAYS_INLINE unsigned ct_mask(unsigned x)
++{
++	hide_value(x);
++	x >>= sizeof(x) * 8 - 1;
++	hide_value(x);
++	return 0 - x;
++}
+ static ALWAYS_INLINE unsigned ct_lt(unsigned a, unsigned b)
+ {
+-	return 0 - ((a - b) >> (sizeof(unsigned) * 8 - 1));
++	return ct_mask(a - b);
+ }
+ static ALWAYS_INLINE unsigned ct_is_zero(unsigned x)
+ {
+-	return 0 - ((~x & (x - 1)) >> (sizeof(unsigned) * 8 - 1));
++	return ct_mask(~x & (x - 1));
+ }
+ #define ct_eq(a, b) ct_is_zero((a) ^ (b))
+ 
+diff --git a/networking/tls.h b/networking/tls.h
+index ec85de512..94b3aee85 100644
+--- a/networking/tls.h
++++ b/networking/tls.h
+@@ -88,6 +88,12 @@ void tls_get_random(void *buf, unsigned len) FAST_FUNC;
+ #define xorbuf_aligned_AES_BLOCK_SIZE(dst,src) xorbuf16_aligned_long(dst,src)
+ #define xorbuf_AES_BLOCK_SIZE(dst,src)         xorbuf16(dst,src)
+ 
++/* Hide from the compiler what it knows about the value of x.
++ * If it sees that a mask is the result of a comparison, or that it is
++ * always 0 or ~0, it can use a branch instead: clang does.
++ */
++#define hide_value(x) asm("" : "+r" (x))
++
+ #define matrixCryptoGetPrngData(buf, len, userPtr) (tls_get_random(buf, len), PS_SUCCESS)
+ 
+ #define psMalloc(pool, size) xmalloc(size)
+
+From 8d6680db5a3658444b5c989f174a21b4d3bb259e Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Thu, 31 Dec 2026 11:12:37 +0000
+Subject: [PATCH 5/5] wget: the internal TLS code checks MACs now, say so in
+ the help text
+
+The help text of FEATURE_WGET_HTTPS says that altered data goes
+unnoticed. This is no longer true, the MACs of incoming records are
+checked. The server's certificate is still not checked.
+
+Assisted-by: Claude Code (Claude Opus 5.6)
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ networking/wget.c | 8 ++------
+ 1 file changed, 2 insertions(+), 6 deletions(-)
+
+diff --git a/networking/wget.c b/networking/wget.c
+index 5cdef1935..cb6904fc4 100644
+--- a/networking/wget.c
++++ b/networking/wget.c
+@@ -68,12 +68,8 @@
+ //config:	Note: currently, TLS code only makes TLS I/O work, it
+ //config:	does *not* check that the peer is who it claims to be, etc.
+ //config:	IOW: it uses peer-supplied public keys to establish encryption
+-//config:	and signing keys, then encrypts and signs outgoing data and
+-//config:	decrypts incoming data.
+-//config:	It does not check signature hashes on the incoming data:
+-//config:	this means that attackers manipulating TCP packets can
+-//config:	send altered data and we unknowingly receive garbage.
+-//config:	(This check might be relatively easy to add).
++//config:	and signing keys, then encrypts and signs outgoing data,
++//config:	and decrypts incoming data and checks its signature hashes.
+ //config:	It does not check public key's certificate:
+ //config:	this means that the peer may be an attacker impersonating
+ //config:	the server we think we are talking to.

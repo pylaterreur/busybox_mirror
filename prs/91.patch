@@ -1,0 +1,609 @@
+From cb9021e3f38edc5cf852ad8d1ef1d61dfda1b912 Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Sun, 27 Dec 2026 20:43:25 +0000
+Subject: [PATCH 1/2] libarchive: set directory attributes after all files are
+ extracted
+
+data_extract_all() created a directory with the mode from the archive,
+and set its owner, mode and mtime right away. So tar xf, if not run as
+root, could not extract the files of a read-only directory (the known
+bug of the "tar writing into read-only dir" test, and a TODO), and the
+mtime of a directory was lost when files were created in it. GNU tar
+sets these attributes after the files of the directory are extracted.
+
+Create a directory with rwx for us and nothing for others, who could
+create files in it meanwhile; with ARCHIVE_DONT_RESTORE_PERM (tar not
+run as root), with its own mode and rwx for us. Remember it, and set its
+owner, mode and mtime in the new restore_dir_attributes(), which tar,
+cpio, rpm and dpkg call when all files and links are extracted. It is
+also die_func meanwhile: GNU tar sets them on fatal errors too. It does
+the directories we created first, in reverse order, so that
+subdirectories are done before the directory they are in becomes
+read-only, then those which already existed, in archive order, so that
+the entries of a directory which is in the archive twice are applied as
+before: in archive order, and with cpio without -u only those which are
+newer than the directory, which it is not once files were extracted into
+it. With ARCHIVE_DONT_RESTORE_PERM, the mode is the one mkdir gave,
+without the bits we added, and directories which already existed keep
+their mode, as before.
+
+Without ARCHIVE_DONT_RESTORE_PERM, a directory which already existed
+still gets the mode from the archive right away, as before, now with rwx
+for us: cpio and dpkg-deb extract the files of a directory whose old
+mode does not let us create files in it. The mtime of a directory is
+still set right away too: for a directory which is in the archive
+again, cpio without -u (ARCHIVE_EXTRACT_NEWER) compares the mtime of the
+entry with it. A directory also gets the setgid bit of the archive right
+away, and with it the group of the archive, so that the directories
+which cpio -d and tar make in it for later entries take them if it has
+them in the archive, as before: mkdir gives a new directory the setgid
+bit of the one it is in. One which we created is 02700 until the end,
+so its group cannot use it meanwhile.
+
+A symlink must not redirect what is set at the end: the directory is
+opened with O_DIRECTORY | O_NOFOLLOW, and it must have the device and
+inode which lstat gave after mkdir. Not run as root, we cannot open a
+directory whose mode does not let us read it, so for a directory which
+is in the archive twice, with such a mode in its first entry, that
+entry wins.
+
+"tar writing into read-only dir" now passes as a normal user and is no
+longer a known bug. The new "tar restores mtime of directories" test
+fails before this change and passes after, as a normal user and as root,
+and so does "cpio -idmu over an existing directory, 0555 in the archive"
+as a normal user. The new "cpio -idmu over an existing 0555 directory",
+"cpio -idm with a directory twice in the archive", "dpkg-deb -x over an
+existing read-only directory", "tar restores mtime of an existing
+directory we cannot read" and "cpio -id: directories made for paths
+take the setgid bit of their parent" pass before and after; they fail if
+the mode of a directory which already existed, the mtime of a directory
+or the setgid bit of a directory is set only at the end.
+
+function                                             old     new   delta
+data_extract_all                                    1088    1434    +346
+restore_dirs                                           -     261    +261
+restore_dir_attributes                                 -      64     +64
+delayed_dirs                                           -      16     +16
+tar_main                                            1271    1276      +5
+rpm_main                                            1240    1245      +5
+get_header_ar                                        451     456      +5
+cpio_main                                            624     629      +5
+delayed_dirs_flags                                     -       4      +4
+------------------------------------------------------------------------------
+(add/remove: 4/0 grow/shrink: 5/0 up/down: 711/0)             Total: 711 bytes
+
+Assisted-by: Claude Code (Claude Opus 5.5)
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ archival/cpio.c                        |   1 +
+ archival/libarchive/data_extract_all.c | 153 ++++++++++++++++++++++---
+ archival/libarchive/get_header_ar.c    |   1 +
+ archival/rpm.c                         |   1 +
+ archival/tar.c                         |   1 +
+ include/bb_archive.h                   |   2 +
+ testsuite/cpio.tests                   |  89 ++++++++++++++
+ testsuite/dpkg-deb.tests               |  11 ++
+ testsuite/tar.tests                    |  41 ++++++-
+ 9 files changed, 281 insertions(+), 19 deletions(-)
+
+diff --git a/archival/cpio.c b/archival/cpio.c
+index c8d72df23..3bbcfd98a 100644
+--- a/archival/cpio.c
++++ b/archival/cpio.c
+@@ -576,6 +576,7 @@ int cpio_main(int argc UNUSED_PARAM, char **argv)
+ 		continue;
+ 
+ 	create_links_from_list(archive_handle->link_placeholders);
++	restore_dir_attributes();
+ 
+ 	if (archive_handle->cpio__blocks != (off_t)-1
+ 	 && !(opt & OPT_QUIET)
+diff --git a/archival/libarchive/data_extract_all.c b/archival/libarchive/data_extract_all.c
+index 3e8792b15..9b16aa026 100644
+--- a/archival/libarchive/data_extract_all.c
++++ b/archival/libarchive/data_extract_all.c
+@@ -5,11 +5,27 @@
+ #include "libbb.h"
+ #include "bb_archive.h"
+ 
++/* A directory whose owner, mode and mtime are set when all files
++ * are extracted, by restore_dir_attributes() */
++struct delayed_dir {
++	dev_t dev;
++	ino_t ino;
++	time_t mtime;
++	uid_t uid;
++	gid_t gid;
++	mode_t mode; /* (mode_t)-1: no chmod */
++	char name[1];
++};
++
++/* [0]: created by data_extract_all(), [1]: already there */
++static llist_t *delayed_dirs[2];
++static unsigned delayed_dirs_flags;
++
+ void FAST_FUNC data_extract_all(archive_handle_t *archive_handle)
+ {
+ 	file_header_t *file_header = archive_handle->file_header;
+ 	int dst_fd;
+-	int res;
++	int res = res; /* for compiler */
+ 	char *hard_link;
+ #if ENABLE_FEATURE_TAR_LONG_OPTIONS
+ 	char *dst_name;
+@@ -171,11 +187,18 @@ void FAST_FUNC data_extract_all(archive_handle_t *archive_handle)
+ 		break;
+ 	}
+ 	case S_IFDIR:
+-//TODO: this causes problems if tarball contains a r-xr-xr-x directory:
+-// we create this directory, and then fail to create files inside it
+-// (if tar xf isn't run as root).
+-// GNU tar works around this by chmod-ing directories *after* all files are extracted.
+-		res = mkdir(dst_name, file_header->mode);
++		/* As GNU tar does, set its owner, mode and mtime when all
++		 * files are extracted (see restore_dir_attributes()): create
++		 * it with rwx for us, so that files can be created in it
++		 * whatever its mode, and nothing for others, who could create
++		 * files in it meanwhile. With ARCHIVE_DONT_RESTORE_PERM, its
++		 * mode is the one mkdir gives it (the umask applied): add rwx
++		 * for us to it.
++		 */
++		res = mkdir(dst_name,
++			(archive_handle->ah_flags & ARCHIVE_DONT_RESTORE_PERM)
++				? file_header->mode | 0700 : 0700
++		);
+ 		if ((res != 0)
+ 		 && (errno != EISDIR) /* btw, Linux doesn't return this */
+ 		 && (errno != EEXIST)
+@@ -226,22 +249,67 @@ void FAST_FUNC data_extract_all(archive_handle_t *archive_handle)
+ 	}
+ 
+ 	if (!S_ISLNK(file_header->mode)) {
+-		if (!(archive_handle->ah_flags & ARCHIVE_DONT_RESTORE_OWNER)) {
+-			uid_t uid = file_header->uid;
+-			gid_t gid = file_header->gid;
++		uid_t uid = file_header->uid;
++		gid_t gid = file_header->gid;
+ #if ENABLE_FEATURE_TAR_UNAME_GNAME
+-			if (!(archive_handle->ah_flags & ARCHIVE_NUMERIC_OWNER)) {
+-				if (file_header->tar__uname) {
++		if (!(archive_handle->ah_flags & (ARCHIVE_DONT_RESTORE_OWNER | ARCHIVE_NUMERIC_OWNER))) {
++			if (file_header->tar__uname) {
+ //TODO: cache last name/id pair?
+-					struct passwd *pwd = getpwnam(file_header->tar__uname);
+-					if (pwd) uid = pwd->pw_uid;
++				struct passwd *pwd = getpwnam(file_header->tar__uname);
++				if (pwd) uid = pwd->pw_uid;
++			}
++			if (file_header->tar__gname) {
++				struct group *grp = getgrnam(file_header->tar__gname);
++				if (grp) gid = grp->gr_gid;
++			}
++		}
++#endif
++		if (S_ISDIR(file_header->mode)) {
++			struct stat st;
++
++			if (lstat(dst_name, &st) == 0 && S_ISDIR(st.st_mode)) {
++				struct delayed_dir *dir;
++
++				dir = xmalloc(sizeof(*dir) + strlen(dst_name));
++				strcpy(dir->name, dst_name);
++				dir->dev = st.st_dev;
++				dir->ino = st.st_ino;
++				dir->uid = uid;
++				dir->gid = gid;
++				dir->mtime = file_header->mtime;
++				dir->mode = file_header->mode;
++				if (archive_handle->ah_flags & ARCHIVE_DONT_RESTORE_PERM) {
++					/* The mode mkdir gave it, without the bits for
++					 * us which we added; no chmod if it existed */
++					mode_t added = 0700 & ~file_header->mode;
++					dir->mode = (res == 0 && added) ? (st.st_mode & ~added) : (mode_t)-1;
+ 				}
+-				if (file_header->tar__gname) {
+-					struct group *grp = getgrnam(file_header->tar__gname);
+-					if (grp) gid = grp->gr_gid;
++				llist_add_to(&delayed_dirs[res != 0], dir);
++				delayed_dirs_flags = archive_handle->ah_flags;
++				/* As GNU tar does, also if we die before the end */
++				die_func = restore_dir_attributes;
++				if (!(archive_handle->ah_flags & ARCHIVE_DONT_RESTORE_PERM)) {
++					/* What is made in it meanwhile takes its group and
++					 * setgid bit: those of the archive, not one which
++					 * mkdir took from the directory it is in */
++					mode_t mode = file_header->mode & S_ISGID;
++					if (mode && !(archive_handle->ah_flags & ARCHIVE_DONT_RESTORE_OWNER))
++						chown(dst_name, (uid_t)-1, gid);
++					/* If it existed, its old mode may not let us create files in it */
++					if (res != 0)
++						mode = file_header->mode;
++					mode |= 0700;
++					if ((st.st_mode ^ mode) & 07777)
++						chmod(dst_name, mode);
+ 				}
++				/* If it is in the archive again,
++				 * ARCHIVE_EXTRACT_NEWER compares with its mtime */
++				goto set_date;
+ 			}
+-#endif
++			if (res == 0) /* we created it, but it is no directory now */
++				goto ret;
++		}
++		if (!(archive_handle->ah_flags & ARCHIVE_DONT_RESTORE_OWNER)) {
+ 			/* GNU tar 1.15.1 uses chown, not lchown */
+ 			chown(dst_name, uid, gid);
+ 		}
+@@ -251,6 +319,7 @@ void FAST_FUNC data_extract_all(archive_handle_t *archive_handle)
+ 		if (!(archive_handle->ah_flags & ARCHIVE_DONT_RESTORE_PERM)) {
+ 			chmod(dst_name, file_header->mode);
+ 		}
++ set_date:
+ 		if (archive_handle->ah_flags & ARCHIVE_RESTORE_DATE) {
+ 			struct timeval t[2];
+ 
+@@ -268,3 +337,53 @@ void FAST_FUNC data_extract_all(archive_handle_t *archive_handle)
+ 	}
+ #endif
+ }
++
++static void restore_dirs(llist_t *list)
++{
++	unsigned ah_flags = delayed_dirs_flags;
++
++	while (list) {
++		struct delayed_dir *dir = (void*)list->data;
++		struct stat st;
++		/* O_NOFOLLOW and the inode check: not if something else,
++		 * a symlink for example, was put in place of the directory */
++		int fd = open(dir->name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
++
++		if (fd >= 0) {
++			if (fstat(fd, &st) == 0
++			 && st.st_dev == dir->dev
++			 && st.st_ino == dir->ino
++			) {
++				if (!(ah_flags & ARCHIVE_DONT_RESTORE_OWNER))
++					fchown(fd, dir->uid, dir->gid);
++				if (dir->mode != (mode_t)-1)
++					fchmod(fd, dir->mode);
++				if (ah_flags & ARCHIVE_RESTORE_DATE) {
++					struct timespec ts[2];
++
++					ts[1].tv_sec = ts[0].tv_sec = dir->mtime;
++					ts[1].tv_nsec = ts[0].tv_nsec = 0;
++					futimens(fd, ts);
++				}
++			}
++			close(fd);
++		}
++		list = list->link;
++	}
++}
++
++/* Not FAST_FUNC: it is also die_func */
++void restore_dir_attributes(void)
++{
++	llist_t *created = delayed_dirs[0];
++	llist_t *existed = delayed_dirs[1];
++
++	die_func = NULL;
++	delayed_dirs[0] = delayed_dirs[1] = NULL;
++	/* The directories which data_extract_all() created, in reverse
++	 * order: subdirectories before the directory they are in */
++	restore_dirs(created);
++	/* Then those which already existed, in archive order: for one
++	 * which is in the archive more than once, its last entry wins */
++	restore_dirs(llist_rev(existed));
++}
+diff --git a/archival/libarchive/get_header_ar.c b/archival/libarchive/get_header_ar.c
+index 8106ccb4d..b672c8891 100644
+--- a/archival/libarchive/get_header_ar.c
++++ b/archival/libarchive/get_header_ar.c
+@@ -131,6 +131,7 @@ char FAST_FUNC get_header_ar(archive_handle_t *archive_handle)
+ 			while (archive_handle->dpkg__action_data_subarchive(sa) == EXIT_SUCCESS)
+ 				continue;
+ 			create_links_from_list(sa->link_placeholders);
++			restore_dir_attributes();
+ 		} else
+ #endif
+ 			archive_handle->action_data(archive_handle);
+diff --git a/archival/rpm.c b/archival/rpm.c
+index e282c5f9f..df0211163 100644
+--- a/archival/rpm.c
++++ b/archival/rpm.c
+@@ -373,6 +373,7 @@ static void extract_cpio(int fd, const char *source_rpm)
+ 	setup_unzip_on_fd(archive_handle->src_fd, /*die_if_not_compressed:*/ 1);
+ 	while (get_header_cpio(archive_handle) == EXIT_SUCCESS)
+ 		continue;
++	restore_dir_attributes();
+ }
+ 
+ //usage:#define rpm_trivial_usage
+diff --git a/archival/tar.c b/archival/tar.c
+index af39ede2e..572deca6a 100644
+--- a/archival/tar.c
++++ b/archival/tar.c
+@@ -1267,6 +1267,7 @@ int tar_main(int argc UNUSED_PARAM, char **argv)
+ 		bb_got_signal = EXIT_SUCCESS; /* saw at least one header, good */
+ 
+ 	create_links_from_list(tar_handle->link_placeholders);
++	restore_dir_attributes();
+ 
+ 	/* Check that every file that should have been extracted was */
+ 	while (tar_handle->accept) {
+diff --git a/include/bb_archive.h b/include/bb_archive.h
+index 8a49ea6a7..eb6bbbff7 100644
+--- a/include/bb_archive.h
++++ b/include/bb_archive.h
+@@ -209,6 +209,8 @@ void create_or_remember_link(llist_t **link_placeholders,
+ 		const char *linkname,
+ 		int hard_link) FAST_FUNC;
+ void create_links_from_list(llist_t *list) FAST_FUNC;
++/* Set the attributes of the directories data_extract_all() extracted */
++void restore_dir_attributes(void);
+ 
+ void data_align(archive_handle_t *archive_handle, unsigned boundary) FAST_FUNC;
+ const llist_t *find_list_entry(const llist_t *list, const char *filename) FAST_FUNC;
+diff --git a/testsuite/cpio.tests b/testsuite/cpio.tests
+index ecb947d46..f430d1ce7 100755
+--- a/testsuite/cpio.tests
++++ b/testsuite/cpio.tests
+@@ -127,6 +127,95 @@ testing "cpio extracts in existing directory" \
+ " "" ""
+ SKIP=
+ 
++# Needs to be run under non-root for meaningful test
++rm -rf cpio.testdir
++mkdir -p cpio.testdir/dir
++echo data >cpio.testdir/dir/file
++optional FEATURE_CPIO_O FEATURE_STAT_FORMAT
++testing "cpio -idmu over an existing 0555 directory" '\
++cd cpio.testdir || exit 1
++find dir | cpio -o -H newc >pack.cpio 2>/dev/null
++rm -r dir; mkdir dir; chmod 555 dir
++cpio -idmu <pack.cpio 2>&1; echo $?
++cat dir/file
++stat -c "%a %n" dir
++' "\
++1 blocks
++0
++data
++755 dir
++" "" ""
++SKIP=
++
++# Needs to be run under non-root for meaningful test
++rm -rf cpio.testdir
++mkdir -p cpio.testdir/dir
++echo data >cpio.testdir/dir/file
++chmod 555 cpio.testdir/dir
++optional FEATURE_CPIO_O FEATURE_STAT_FORMAT
++testing "cpio -idmu over an existing directory, 0555 in the archive" '\
++cd cpio.testdir || exit 1
++find dir | cpio -o -H newc >pack.cpio 2>/dev/null
++chmod 755 dir; rm -r dir; mkdir dir
++cpio -idmu <pack.cpio 2>&1; echo $?
++cat dir/file
++stat -c "%a %n" dir
++chmod 755 dir
++' "\
++1 blocks
++0
++data
++555 dir
++" "" ""
++SKIP=
++
++# A directory made for a path takes the setgid bit of the directory it is
++# in, if the entry of that directory has it
++rm -rf cpio.testdir
++mkdir -p cpio.testdir/dir/sub cpio.testdir/dir/plain/sub
++>cpio.testdir/dir/sub/file
++>cpio.testdir/dir/plain/sub/file
++chmod 2755 cpio.testdir/dir
++chmod 755 cpio.testdir/dir/plain
++optional FEATURE_CPIO_O FEATURE_STAT_FORMAT
++testing "cpio -id: directories made for paths take the setgid bit of their parent" '\
++cd cpio.testdir || exit 1
++printf "dir\ndir/sub/file\ndir/plain\ndir/plain/sub/file\n" | cpio -o -H newc >pack.cpio 2>/dev/null
++rm -r dir
++cpio -id <pack.cpio 2>&1; echo $?
++stat -c "%a %n" dir dir/sub dir/plain dir/plain/sub
++' "\
++2 blocks
++0
++2755 dir
++2755 dir/sub
++755 dir/plain
++755 dir/plain/sub
++" "" ""
++SKIP=
++
++# The last entry of a directory which is in the archive twice wins
++rm -rf cpio.testdir
++mkdir -p cpio.testdir/d
++optional FEATURE_CPIO_O FEATURE_TOUCH_SUSV3 FEATURE_STAT_FORMAT
++testing "cpio -idm with a directory twice in the archive" '\
++cd cpio.testdir || exit 1
++chmod 750 d; touch -t 200102030405 d
++echo d | cpio -o -H newc >1.cpio 2>/dev/null
++chmod 500 d; touch -t 200202030405 d ref
++echo d | cpio -o -H newc >2.cpio 2>/dev/null
++rmdir d
++# 1.cpio without its trailer: the entry of d is 112 bytes
++{ dd bs=112 count=1 <1.cpio; cat 2.cpio; } 2>/dev/null | cpio -idm 2>&1; echo $?
++t=$(stat -c %Y ref)
++stat -c "%a %Y %n" d | sed "s/ $t / ref /"
++' "\
++1 blocks
++0
++500 ref d
++" "" ""
++SKIP=
++
+ optional FEATURE_CPIO_O
+ testing "cpio uses by default uid/gid" \
+ "echo $0 | cpio -o -H newc | cpio -tv 2>&1 | head -n1 | awk ' { print \$2 } '; echo \$?" \
+diff --git a/testsuite/dpkg-deb.tests b/testsuite/dpkg-deb.tests
+index 711b27b9f..baa048c1b 100755
+--- a/testsuite/dpkg-deb.tests
++++ b/testsuite/dpkg-deb.tests
+@@ -71,6 +71,17 @@ PKG/bin/hello
+ " \
+ 	"" ""
+ 
++# Needs to be run under non-root for meaningful test
++testing "dpkg-deb -x over an existing read-only directory" \
++	'mkdir -p PKG/bin; chmod 555 PKG/bin; dpkg-deb -x hello.deb PKG 2>&1; echo $?; find PKG; chmod -R u+w PKG; rm -rf PKG' \
++	"\
++0
++PKG
++PKG/bin
++PKG/bin/hello
++" \
++	"" ""
++
+ }
+ 
+ cd .. || exit 1
+diff --git a/testsuite/tar.tests b/testsuite/tar.tests
+index 40ff49477..8a306ae91 100755
+--- a/testsuite/tar.tests
++++ b/testsuite/tar.tests
+@@ -177,7 +177,6 @@ SKIP=
+ cd .. || exit 1; rm -rf tar.tempdir 2>/dev/null
+ 
+ mkdir tar.tempdir && cd tar.tempdir || exit 1
+-test x"$SKIP_KNOWN_BUGS" = x"" && {
+ # Needs to be run under non-root for meaningful test
+ optional FEATURE_TAR_CREATE
+ testing "tar writing into read-only dir" '\
+@@ -201,7 +200,45 @@ dr-xr-x--- input_dir
+ " \
+ "" ""
+ SKIP=
+-}
++cd .. || exit 1; rm -rf tar.tempdir 2>/dev/null
++
++mkdir tar.tempdir && cd tar.tempdir || exit 1
++# The mtime of a directory must be set after its files are extracted
++optional FEATURE_TAR_CREATE FEATURE_TOUCH_SUSV3 FEATURE_STAT_FORMAT
++testing "tar restores mtime of directories" '\
++mkdir -p dir/sub
++>dir/sub/file
++touch -t 200102030405 ref dir/sub dir
++tar cf test.tar dir
++rm -rf dir
++tar xf test.tar
++t=$(stat -c %Y ref)
++stat -c "%Y %n" dir dir/sub | sed "s/^$t /ref /"
++' "\
++ref dir
++ref dir/sub
++" \
++"" ""
++SKIP=
++cd .. || exit 1; rm -rf tar.tempdir 2>/dev/null
++
++mkdir tar.tempdir && cd tar.tempdir || exit 1
++# Needs to be run under non-root for meaningful test
++optional FEATURE_TAR_CREATE FEATURE_TOUCH_SUSV3 FEATURE_STAT_FORMAT
++testing "tar restores mtime of an existing directory we cannot read" '\
++mkdir dir
++touch -t 200102030405 ref dir
++tar cf test.tar dir
++rm -r dir; mkdir dir; chmod 300 dir
++tar xf test.tar
++t=$(stat -c %Y ref)
++stat -c "%Y %n" dir | sed "s/^$t /ref /"
++chmod 700 dir
++' "\
++ref dir
++" \
++"" ""
++SKIP=
+ cd .. || exit 1; rm -rf tar.tempdir 2>/dev/null
+ 
+ mkdir tar.tempdir && cd tar.tempdir || exit 1
+
+From 6630735794546ec7589c8b3e2d497efa9b330c14 Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Sun, 27 Dec 2026 22:30:46 +0000
+Subject: [PATCH 2/2] dpkg-deb: restore the mtimes of the extracted files
+
+dpkg-deb -x and -e extract without ARCHIVE_RESTORE_DATE: every file
+and directory gets the time of the extraction. Debian's dpkg-deb
+extracts with tar, which keeps the mtimes of the package.
+Set ARCHIVE_RESTORE_DATE.
+
+function                                             old     new   delta
+dpkg_deb_main                                        530     537      +7
+------------------------------------------------------------------------------
+(add/remove: 0/0 grow/shrink: 1/0 up/down: 7/0)                 Total: 7 bytes
+
+Assisted-by: Claude Code (Claude Opus 5.5)
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ archival/dpkg_deb.c      |  2 ++
+ testsuite/dpkg-deb.tests | 34 ++++++++++++++++++++++++++++++++++
+ 2 files changed, 36 insertions(+)
+
+diff --git a/archival/dpkg_deb.c b/archival/dpkg_deb.c
+index dda931169..e9b0f1e56 100644
+--- a/archival/dpkg_deb.c
++++ b/archival/dpkg_deb.c
+@@ -53,6 +53,8 @@ int dpkg_deb_main(int argc UNUSED_PARAM, char **argv)
+ 
+ 	/* Setup the tar archive handle */
+ 	tar_archive = init_handle();
++	/* The standard tool extracts with tar, which restores mtimes */
++	tar_archive->ah_flags = ARCHIVE_RESTORE_DATE;
+ 
+ 	/* Setup an ar archive handle that refers to the gzip sub archive */
+ 	ar_archive = init_handle();
+diff --git a/testsuite/dpkg-deb.tests b/testsuite/dpkg-deb.tests
+index baa048c1b..fc3939223 100755
+--- a/testsuite/dpkg-deb.tests
++++ b/testsuite/dpkg-deb.tests
+@@ -84,6 +84,40 @@ PKG/bin/hello
+ 
+ }
+ 
++# A package whose files and directories have an old mtime
++mk_old_deb()
++{
++	mkdir mkdeb
++	cd mkdeb || exit 1
++	mkdir bin
++	echo >bin/f
++	printf 'Package: old\n' >control
++	touch -t 200102030405 bin/f bin control
++	tar czf data.tar.gz bin
++	tar czf control.tar.gz control
++	printf '2.0\n' >debian-binary
++	ar rc ../old.deb debian-binary control.tar.gz data.tar.gz
++	cd .. || exit 1
++	rm -rf mkdeb
++}
++
++optional FEATURE_TOUCH_SUSV3 FEATURE_STAT_FORMAT
++testing "dpkg-deb -x and -e restore mtimes" '\
++(set -e; mk_old_deb)
++dpkg-deb -x old.deb PKG; dpkg-deb -e old.deb; echo $?
++touch -t 200102030405 ref
++t=$(stat -c %Y ref)
++stat -c "%Y %n" PKG/bin PKG/bin/f DEBIAN/control | sed "s/^$t /ref /"
++rm -rf PKG DEBIAN old.deb ref
++' "\
++0
++ref PKG/bin
++ref PKG/bin/f
++ref DEBIAN/control
++" \
++	"" ""
++SKIP=
++
+ cd .. || exit 1
+ rm -rf dpkg.testdir
+ 

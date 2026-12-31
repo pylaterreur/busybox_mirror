@@ -1,0 +1,101 @@
+From 2f1f29b624ae8c1cbbd344d11d371bc1e13e0f56 Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Thu, 31 Dec 2026 07:37:53 +0000
+Subject: [PATCH] nc: don't read past the end of an IPv4 address
+
+"remend = *themaddr" copies a whole len_and_sockaddr, 32 bytes if
+FEATURE_IPV6 is on. But xhost2sockaddr() allocates only what the address
+needs: 20 bytes for an IPv4 one. The usual allocators don't mind, but in a
+build with CONFIG_DEBUG_SANITIZE, "nc 127.0.0.1 PORT" always stops with
+a report of AddressSanitizer.
+
+Neither copy is needed: remend is used only in dolisten(), after
+recv_from_to() or accept() put the address of the peer there.
+
+The tests fail without the change only if built with CONFIG_DEBUG_SANITIZE.
+
+function                                             old     new   delta
+nc_main                                             1082    1067     -15
+dolisten                                            1039    1024     -15
+------------------------------------------------------------------------------
+(add/remove: 0/0 grow/shrink: 0/2 up/down: 0/-30)             Total: -30 bytes
+
+Assisted-by: Claude Code (Claude Opus 5.6)
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ networking/nc_bloaty.c |  5 +----
+ testsuite/nc.tests     | 41 +++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 42 insertions(+), 4 deletions(-)
+ create mode 100755 testsuite/nc.tests
+
+diff --git a/networking/nc_bloaty.c b/networking/nc_bloaty.c
+index 4b471331e..45e23c9e0 100644
+--- a/networking/nc_bloaty.c
++++ b/networking/nc_bloaty.c
+@@ -352,10 +352,8 @@ static void dolisten(int is_persistent, char **proggie)
+ 
+ 		/* If peer address is specified, connect to it */
+ 		remend.len = LSA_SIZEOF_SA;
+-		if (themaddr) {
+-			remend = *themaddr;
++		if (themaddr)
+ 			xconnect(netfd, &themaddr->u.sa, themaddr->len);
+-		}
+ 		/* peek first packet and remember peer addr */
+ 		arm(o_wait);                /* might as well timeout this, too */
+ 		if (setjmp(jbuf) == 0) {       /* do timeout for initial connect */
+@@ -914,7 +912,6 @@ int nc_main(int argc UNUSED_PARAM, char **argv)
+ 		if (!themaddr)
+ 			bb_show_usage();
+ 
+-		remend = *themaddr;
+ 		if (o_verbose)
+ 			themdotted = xmalloc_sockaddr2dotted(&themaddr->u.sa);
+ 
+diff --git a/testsuite/nc.tests b/testsuite/nc.tests
+new file mode 100755
+index 000000000..a2f34c794
+--- /dev/null
++++ b/testsuite/nc.tests
+@@ -0,0 +1,41 @@
++#!/bin/sh
++# Licensed under GPLv2, see file LICENSE in this source tree.
++
++. ./testing.sh
++
++# testing "test name" "commands" "expected result" "file input" "stdin"
++
++# IPv4 addresses have less memory than IPv6 ones. That nc does not read past
++# their end is only checked if built with CONFIG_DEBUG_SANITIZE.
++
++port=$((20000 + $$ % 5000))
++peer=$((port + 5000))
++
++# Wait up to 5 seconds until the server with this log listens
++listening() {
++	n=0
++	until grep -qs listening "$1"; do
++		n=$((n + 1))
++		[ $n -lt 50 ] || return 1
++		sleep 0.1
++	done
++}
++
++optional NC_SERVER NC_110_COMPAT
++testing "nc connects to IPv4 address" \
++	"nc -v -l -w 5 -s 127.0.0.1 -p $port -e echo OK 2>nc.log &
++	listening nc.log && nc 127.0.0.1 $port </dev/null" \
++	"OK\n" "" ""
++rm -f nc.log
++
++testing "nc -u -l with IPv4 address of peer" \
++	"nc -v -u -l -w 5 -s 127.0.0.1 -p $port 127.0.0.1 $peer \
++		-e sh -c 'head -n1 >nc.out' 2>nc.log &
++	listening nc.log && nc -u -s 127.0.0.1 -p $peer 127.0.0.1 $port -e echo OK
++	wait
++	cat nc.out" \
++	"OK\n" "" ""
++rm -f nc.log nc.out
++SKIP=
++
++exit $FAILCOUNT

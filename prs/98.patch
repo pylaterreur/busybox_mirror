@@ -1,0 +1,146 @@
+From dcd81d4997000022a8836dfce2ae1e06ed64bf45 Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Thu, 31 Dec 2026 04:35:14 +0000
+Subject: [PATCH] uhttpd: don't crash on a NUL byte in the request line
+
+get_line() returns NULL when a line has a NUL byte in it, but
+handle_request() did not check this for the request line. For any
+method other than GET and HEAD, strchr() then gets the NULL, and the
+worker dies of SIGSEGV, with all the other connections it serves.
+"POST /\0 HTTP/1.1", or just "\0\n\n", is enough, from any client.
+GET and HEAD got a 400, but only after reading the byte before rdbuf[]
+in search of the line end.
+
+Respond 400 and close the connection, as for a bad header line.
+
+The new test sends such request lines while another request is in
+progress on the same worker, and wants a 400 for each of them and a
+200 for the other request.
+
+function                                             old     new   delta
+handle_request                                      2624    2639     +15
+------------------------------------------------------------------------------
+(add/remove: 0/0 grow/shrink: 1/0 up/down: 15/0)               Total: 15 bytes
+
+Assisted-by: Claude Code (Claude Opus 5.5)
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ networking/uhttpd.c                         |  2 +
+ testsuite/uhttpd/uhttpd-NUL-in-request-line | 95 +++++++++++++++++++++
+ 2 files changed, 97 insertions(+)
+ create mode 100755 testsuite/uhttpd/uhttpd-NUL-in-request-line
+
+diff --git a/networking/uhttpd.c b/networking/uhttpd.c
+index 2e1a3872f..f15c1a611 100644
+--- a/networking/uhttpd.c
++++ b/networking/uhttpd.c
+@@ -1718,6 +1718,8 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
+ 	BUILD_BUG_ON(offsetof(http_conn_t, rdbuf) & 3);
+ 	next_line = c->rdbuf;
+ 	url = get_line(&next_line, 0); // the request line: not a NAME: line
++	if (!url) // The line has a NUL: respond 400
++		goto bad;
+ 	if (MATCH_ALIGNED32_STR(c->rdbuf, "GET ")) {
+ 		// GET: most common
+ 		c->method = METHOD_GET;
+diff --git a/testsuite/uhttpd/uhttpd-NUL-in-request-line b/testsuite/uhttpd/uhttpd-NUL-in-request-line
+new file mode 100755
+index 000000000..793a59fc7
+--- /dev/null
++++ b/testsuite/uhttpd/uhttpd-NUL-in-request-line
+@@ -0,0 +1,95 @@
++#!/bin/sh
++# FEATURE: CONFIG_FEATURE_UNIX_LOCAL CONFIG_NC CONFIG_NC_EXTRA CONFIG_LONG_OPTS
++
++# If run by "runtest uhttpd", the script is run in .tmpdir.APPLET/
++# The output (stdout+err) goes to .tmpdir.APPLET/TESTNAME.stdout.txt
++# Under "runtest uhttpd", "set -e" is active, let's set it unconditionally:
++set -e
++
++die() { printf '%s\n' "${0##*/}: $*" >&2; exit 1; }
++
++# If run as "sh [-x] testsuite/APPLET/THIS_TEST", use busybox from cwd:
++if test -x ./busybox; then
++	bb="$PWD/busybox"
++else
++	bb=`command -v busybox` || die "No busybox"
++	echo "Testing this busybox binary: $bb"
++fi
++"$bb" uhttpd --help >/dev/null || die "No uhttpd applet"
++"$bb" nc --help >/dev/null || die "No nc applet"
++
++# Prep
++# Per-script test dir: tests can run in parallel
++testdir="${0##*/}.testdir"
++rm -rf "$testdir"
++# We want pidof/killall to see our processes not all named "busybox",
++# for this to work, they need to be started under their names, not via "busybox APPLET"
++mkdir -p "$testdir/bin"
++cd "$testdir"
++ln -s -- "$bb" bin/busybox
++ln -s -- "$bb" bin/uhttpd
++# We want our nc, not the system one: we use "local:SOCKET" peer address
++ln -s -- "$bb" bin/nc
++export PATH="$PWD/bin:$PATH"
++
++# Startup
++mkdir -p http
++# One worker: the bystander connection below shares it with the bad requests
++#strace -tt -s99 -ff -o ustrace.log -D \
++uhttpd -f -v -h http -p local:uhttpd.socket --workers 1 >uhttpd.log 2>&1 &
++UHPID=$!
++trap 'touch go; kill $UHPID 2>/dev/null' EXIT
++sleep 0.1
++test -S uhttpd.socket || die "No uhttpd.socket??"
++
++# Tests
++# A NUL byte in the request line: get_line() refuses such a line.
++# The request must get a 400 and only its own connection closed,
++# not crash the worker (and with it, every other connection it serves).
++printf 'Hello\n' >http/hello.txt
++
++# A bystander: a request in progress on the same worker
++{ printf 'GET /hello.txt HTTP/1.1\r\n'; i=0; while ! test -e go && test $i -lt 100; do i=$((i+1)); sleep 0.1; done; printf 'Connection: close\r\n\r\n'; } \
++	| nc local:uhttpd.socket >BYSTANDER.log &
++BYSTANDER=$!
++sleep 0.3
++
++printf 'HTTP/1.1 400 \r\nConnection: close\r\n\r\n' >EXPECTED-400.cmp
++bad_line() { # bad_line REQUEST : must give an exact 400
++	printf %b "$1" | nc local:uhttpd.socket >RESPONSE.log || true
++	sed -e '/^Date: /d' RESPONSE.log >RESPONSE.cmp
++	if ! cmp -s EXPECTED-400.cmp RESPONSE.cmp; then
++		printf "request was: '%s'\n" "$1"
++		echo "--- expected:"; od -c EXPECTED-400.cmp
++		echo "--- got:";      od -c RESPONSE.cmp
++		die "FAIL: this request line was not rejected"
++	fi
++}
++bad_line 'POST /\0 HTTP/1.1\r\n\r\n'
++bad_line '\0\n\n'
++bad_line 'A\0\r\n\r\n'
++bad_line 'GET /\0 HTTP/1.1\r\n\r\n'
++bad_line 'HEAD /\0 HTTP/1.1\r\n\r\n'
++
++touch go
++wait $BYSTANDER || true
++sed -e '/^Date: /d' -e '/^Last-Modified: /d' -e '/^ETag: /d' BYSTANDER.log >RESPONSE.cmp
++printf 'HTTP/1.1 200 \r\nContent-Type: text/plain\r\nAccept-Ranges: bytes\r\nContent-Length: 6\r\nConnection: close\r\n\r\nHello\n' >EXPECTED-200.cmp
++if ! cmp -s EXPECTED-200.cmp RESPONSE.cmp; then
++	echo "--- expected (bystander):"; od -c EXPECTED-200.cmp
++	echo "--- got:";                 od -c RESPONSE.cmp
++	die "FAIL: the bystander connection was not served"
++fi
++if grep 'exited' uhttpd.log; then
++	die "FAIL: the worker died"
++fi
++echo "PASS: ${0##*/}"
++
++# Cleanup
++kill "$UHPID"
++wait
++trap - EXIT
++# FYI for the user (not considered an error): "did my other tests erroneously left running test servers?"
++u=`pidof uhttpd` || true # for set -e
++test "$u" && echo "uhttpd process(es) still exist? pids: $u"
++true # don't exit with possibly nonzero exitcode of "test"

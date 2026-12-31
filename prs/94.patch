@@ -1,0 +1,197 @@
+From b0a4ef8055aaf8b16eb97f55873f4049acd95de9 Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Wed, 30 Dec 2026 13:22:03 +0000
+Subject: [PATCH] tls: send close_notify when tls_run_copy_loop() exits on
+ local EOF
+
+With TLSLOOP_EXIT_ON_LOCAL_EOF (ssl_server, ssl_client -s, wget's FTPS
+control connection), tls_run_copy_loop() returns when its input ends
+and the process exits. The peer sees the connection close without a
+close_notify alert, as if someone had cut it: openssl s_client (OpenSSL
+3.5.5) says "unexpected eof while reading" and exits with 1, gnutls-cli
+(3.8.12) says "The TLS connection was non-properly terminated", and
+curl (8.18.0) fails with error 56 when the response ends with the
+connection.
+
+Send close_notify before returning, as uhttpd does with
+tls_send_close_notify(), which now shares the code.
+
+function                                             old     new   delta
+send_close_notify                                      -      32     +32
+tls_run_copy_loop                                    391     397      +6
+tls_send_close_notify                                 94      70     -24
+------------------------------------------------------------------------------
+(add/remove: 1/0 grow/shrink: 1/1 up/down: 38/-24)             Total: 14 bytes
+
+Assisted-by: Claude Code (Claude Opus 5.5)
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ networking/tls.c                              |  19 ++--
+ .../ssl_server-close_notify-openssl           | 107 ++++++++++++++++++
+ 2 files changed, 119 insertions(+), 7 deletions(-)
+ create mode 100755 testsuite/ssl_server/ssl_server-close_notify-openssl
+
+diff --git a/networking/tls.c b/networking/tls.c
+index a24c87cb8..de52baee4 100644
+--- a/networking/tls.c
++++ b/networking/tls.c
+@@ -2533,6 +2533,14 @@ void FAST_FUNC tls_handshake(tls_state_t *tls, const char *sni)
+ // openssl s_server -key key.pem -cert server.pem -debug -tls1_2 -cipher NULL
+ // openssl s_client -connect 127.0.0.1:4433 -debug -tls1_2 -cipher NULL-SHA256
+ 
++static void send_close_notify(tls_state_t *tls)
++{
++	uint8_t *p = tls_get_outbuf(tls, 2);
++	p[0] = 1; // "warning" (IOW: not error)
++	p[1] = 0; // "close_notify"
++	twrite_encrypted(tls, 2, RECORD_TYPE_ALERT);
++}
++
+ void FAST_FUNC tls_run_copy_loop(tls_state_t *tls, unsigned flags)
+ {
+ 	int inbuf_size;
+@@ -2614,8 +2622,10 @@ void FAST_FUNC tls_run_copy_loop(tls_state_t *tls, unsigned flags)
+ 				 */
+ 				pfds[0].fd = -1;
+ 				tls_free_outbuf(tls); /* mem usage optimization */
+-				if (flags & TLSLOOP_EXIT_ON_LOCAL_EOF)
++				if (flags & TLSLOOP_EXIT_ON_LOCAL_EOF) {
++					send_close_notify(tls);
+ 					break;
++				}
+ 					//TODO: if (pfds[1].revents) network has data, do a last read from it before exiting.
+ 			} else {
+ 				if (nread == inbuf_size) {
+@@ -3694,18 +3704,13 @@ int FAST_FUNC tls_write_flush(tls_state_t *tls)
+ // TLS_FATAL: network write error
+ int FAST_FUNC tls_send_close_notify(tls_state_t *tls)
+ {
+-	uint8_t *p;
+-
+ 	if (tls->handshake_step != 5)
+ 		return TLS_OK; // TLS handshake not finished: NOP
+ 
+ 	if (setjmp(tls->err.jmp))
+ 		return TLS_FATAL;
+ 
+-	p = tls_get_outbuf(tls, 2);
+-	p[0] = 1; // "warning" (IOW: not error)
+-	p[1] = 0; // "close_notify"
+-	twrite_encrypted(tls, 2, RECORD_TYPE_ALERT);
++	send_close_notify(tls);
+ 	return flush_twrite(tls);
+ }
+ # endif // TLS_ASYNC
+diff --git a/testsuite/ssl_server/ssl_server-close_notify-openssl b/testsuite/ssl_server/ssl_server-close_notify-openssl
+new file mode 100755
+index 000000000..6e5168834
+--- /dev/null
++++ b/testsuite/ssl_server/ssl_server-close_notify-openssl
+@@ -0,0 +1,107 @@
++#!/bin/sh
++# FEATURE: CONFIG_TCPSVD CONFIG_ECHO
++
++# ssl_server ends the TLS session with a close_notify alert
++# when PROG's output ends. Without one, openssl s_client
++# (OpenSSL 3) reports "unexpected eof while reading" and exits with 1.
++
++# If run by "runtest ssl_server", the script is run in .tmpdir.APPLET/
++# The output (stdout+err) goes to .tmpdir.APPLET/TESTNAME.stdout.txt
++# Under "runtest ssl_server", "set -e" is active, let's set it unconditionally:
++set -e
++
++CERT="\
++-----BEGIN PRIVATE KEY-----
++MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC938kfZsnl/eFj
++a1exHDxAnckq7587fI+KRdnrbvrRn1Z7yfVz2xE2AndgnHDdGur8qX+Gda39Gq2Q
++DbGVsTKGQVsaLKKTf4D8mRfoM3nHRFl9izgMA+9gWStLLnLrDVD6tFZHGonpFuGl
++oWJk11ZmqxTMoaCRcrUObJ3fjaxwVIptp5PMtd4kAR9wbm6qpJGwYyfhluKuuWy4
++WIi+CyeYMiDE+TB7ggtjnKrsSAYD8zbv1mo74ACwBlwz8MDNCBRniVPf6FOXCMAq
++meyFr8HnoBRa1if81ABF82OSPFsukEHI+43t55z5KZ8tqDs/xOW+M4BUTLVYJxvf
++FkYBUuDfAgMBAAECggEADpsz/BPqrSQiHgVIain7YpcgvgpP7AIRgrgL4wYXCmAh
++BYXMOXzdLpPy/f4a2o9zCzu4wS21VDakqmO7SQIoGlbVvMY5PXJ+CDB4u9aV5CPY
++ZIV8qsP0uqsxXue0VGuiUp7j0jVy7Xjio9yt1ocQMPaxM2qtkPLLhdAKNwPNg5iD
++ByU5BONiq4auI/WSGaKBX3v86Tl1Zr6T3ieEJPg6GeGO9XRRDRMjzXU+vSyX77jN
++U/fYDWRvfAOQw3hjfalvGG9f+LPz9J0fRpa+/VBuDTDiXzfRv3tFJAPSpKJb9vV0
++CIDRIfdZai5GBmJmai4sLckA3wtG0LylIONUZl8iJQKBgQD+VmSPIEHXduCl6M/C
++FrQK9q3Odclbzy3lmiyXhl4h3sXeetOkZSlLswxbaEvQzPm2S3gkY10eHstcVAsL
++KZs0yp8kchAVu2OSflONjKtepCbQaa37nbxYDK0SP/2QwBh/Qx+2ICMUXVUqFJts
++6Uha46mx/8DNBsasaT3pR+Ng3QKBgQC/HYUsoXbq4Sg1wjugqO5eJ2WoXvZlrdv7
++DxIoL5vOCkeUX1utRs4argw5wtUG0AJPX4d6hDgyMMyrRpbTuNuOwTkTELh/O2Jc
++BeXcxgOiBQt0ICsLRiJDfXJcKifO9cV6EGpllqYFkrsiRSEtq6M+J6Lh9ClNflFV
++6sPOw0Ju6wKBgQCyol8yn4dfHCGgpan2Ohfuc1+T2Oq6TwN/dg/HxRosU9lJ757i
++oiKlBnaxZMmLN8xTmyIg/KEUXLCcgnLXPjvCkmXAJVTizqCa7Zslmh1q9YRFcVQ/
++m4QDm7ObU9J2blVGXRDSzDOXRA5i5eJcVmT5YVl4qZby6cV0pt5TEKjFCQKBgF0q
+++fpI+J0GiMC0YLcww4u47xEGwl3NRPl+Xl6i3vSyBDUry5iMdPuCr8kU1x8MFqQ1
++MOmkPXUSXyR8NBkg/D/6qGVH+HlmLMwpv+ZBzhGVHgFNkU5csWVvaWnOzztQiyW3
++jPbbWzJKVtodE1CdZOZvEjPPALebhfE5kp1giSljAoGBAMElKxN8CSUOSYkV6/Lj
++umAx6dy/nHD5MdIgUy9E/wBdT0QZ6onKphhBCcsU9iGCoYKrfUaLBH2FBzBsmIbI
++WDE7BaLwm/B9LaZaK7me3XBVIZOYak/fEQ98UuOFExhtI7G+4X3Cd9LomrL9jWqX
++jJeUPOoHEJkDEDOx6ASqwbLu
++-----END PRIVATE KEY-----
++-----BEGIN CERTIFICATE-----
++MIIDIjCCAgqgAwIBAgIUL0vwKeFriBfGl7/g9CUYqbaLhr8wDQYJKoZIhvcNAQEL
++BQAwMDEaMBgGA1UECgwRQnVzeUJveCBUZXN0c3VpdGUxEjAQBgNVBAMMCWxvY2Fs
++aG9zdDAgFw0yNjEyMTkyMzU5MTRaGA8yMDU0MDUwNTIzNTkxNFowMDEaMBgGA1UE
++CgwRQnVzeUJveCBUZXN0c3VpdGUxEjAQBgNVBAMMCWxvY2FsaG9zdDCCASIwDQYJ
++KoZIhvcNAQEBBQADggEPADCCAQoCggEBAL3fyR9myeX94WNrV7EcPECdySrvnzt8
++j4pF2etu+tGfVnvJ9XPbETYCd2CccN0a6vypf4Z1rf0arZANsZWxMoZBWxosopN/
++gPyZF+gzecdEWX2LOAwD72BZK0sucusNUPq0VkcaiekW4aWhYmTXVmarFMyhoJFy
++tQ5snd+NrHBUim2nk8y13iQBH3BubqqkkbBjJ+GW4q65bLhYiL4LJ5gyIMT5MHuC
++C2OcquxIBgPzNu/WajvgALAGXDPwwM0IFGeJU9/oU5cIwCqZ7IWvweegFFrWJ/zU
++AEXzY5I8Wy6QQcj7je3nnPkpny2oOz/E5b4zgFRMtVgnG98WRgFS4N8CAwEAAaMy
++MDAwHQYDVR0OBBYEFJLC+M4F+8b/1bKRdvArpE4lQJGDMA8GA1UdEwEB/wQFMAMB
++Af8wDQYJKoZIhvcNAQELBQADggEBADo8eV9SiIdNER4WL50IX3CeUbyTb8ViO9bM
++FyPkOm/f3yqSYI1OYxn7shke2KELqPaIyybPKJwWLy+i/d0GWbNJG9FlFC/t+0wP
++O/k/sLjAFzhCZqSjOw4XXzbt2hl4z1rLG2PRrWWWogqufo7vY3dFzzzu8x6VsFfP
++4a/i3BdgGOtdhWco8n1JI0cJNdQvFgcpx3RckdqTyUzjKawkKHPfOK0kU98Sewnw
++kVIaikH06euTrXkeWruGB1CltuYrOqQbOkWvfEek7Gqji9EZy1njuhGVc+tu5MMS
++b9/Vak8OpzvATnS6Umyi+APmDXNJBxcKK8hCb21nlnO+Mz/ePjs=
++-----END CERTIFICATE-----"
++
++die() { printf '%s\n' "${0##*/}: $*" >&2; exit 1; }
++
++# If run as "sh [-x] testsuite/APPLET/THIS_TEST", use busybox from cwd:
++if test -x ./busybox; then
++	bb="$PWD/busybox"
++else
++	bb=`command -v busybox` || die "No busybox"
++	echo "Testing this busybox binary: $bb"
++fi
++"$bb" ssl_server --help >/dev/null || die "No ssl_server applet"
++"$bb" tcpsvd --help >/dev/null || die "No tcpsvd applet"
++command -v openssl >/dev/null || die "openssl binary needed for TLS interop tests"
++
++# Prep
++testdir="${0##*/}.testdir"
++rm -rf "$testdir"
++mkdir -p "$testdir/bin"
++cd "$testdir"
++ln -s -- "$bb" bin/busybox
++ln -s -- "$bb" bin/ssl_server
++ln -s -- "$bb" bin/tcpsvd
++ln -s -- "$bb" bin/echo
++export PATH="$PWD/bin:$PATH"
++
++# TLS needs TCP: pick a port unlikely to clash (sequential test runs)
++PORT=$((15000 + $$ % 5000))
++
++# Startup
++echo "$CERT" >test.pem
++tcpsvd 127.0.0.1 $PORT ssl_server -f test.pem echo Hello >server.log 2>&1 &
++SPID=$!
++trap 'kill $SPID 2>/dev/null' EXIT
++sleep 0.2
++
++# Tests
++openssl s_client -connect 127.0.0.1:$PORT -quiet </dev/null >RESPONSE.log 2>s_client.log \
++	|| { cat s_client.log; die "FAIL: s_client failed"; }
++test "`cat RESPONSE.log`" = "Hello" || die "FAIL: s_client got '`cat RESPONSE.log`'"
++
++echo "PASS: ${0##*/}"
++
++# Cleanup
++kill "$SPID"
++wait
++trap - EXIT
++true

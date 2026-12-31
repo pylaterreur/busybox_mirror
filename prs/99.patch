@@ -1,0 +1,339 @@
+From bdafcb5b2fc59bcf5615c6e0d6158c23e18bbe5a Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Thu, 31 Dec 2026 02:57:04 +0000
+Subject: [PATCH] tls: don't use the handshake state after the handshake
+
+When the handshake is over, tls->hsd is freed and set to NULL. But
+tls_process_buffered_record() still hashes every handshake record into
+it, and such records can come later: a HelloRequest from a server, or
+the ClientHello of a client which wants to renegotiate. That crashes
+ssl_client and wget, ssl_server, and uhttpd's worker process with all
+its other connections. Without an MMU, it writes to low memory instead.
+
+We do not renegotiate. A client may ignore a HelloRequest, or answer it
+with a no_renegotiation alert (RFC 5246 7.4.1.1). Ignore it: openssl
+s_server and Apache end the connection when they get this alert, and
+don't when they get no answer. Every other handshake message after the
+handshake is an error now. It ends only the connection it came from.
+
+The new tests have openssl as the peer, which can ask for renegotiation
+on both sides.
+
+function                                             old     new   delta
+tls_xread_record                                     902     967     +65
+tls_run_copy_loop                                    391     404     +13
+------------------------------------------------------------------------------
+(add/remove: 0/0 grow/shrink: 2/0 up/down: 78/0)               Total: 78 bytes
+
+Assisted-by: Claude Code (Claude Opus 5.6)
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ networking/tls.c                              | 21 ++++-
+ .../ssl_client-hello_request-openssl          | 79 +++++++++++++++++
+ .../ssl_server-renegotiation-openssl          | 79 +++++++++++++++++
+ .../uhttpd/uhttpd-tls-renegotiation-openssl   | 85 +++++++++++++++++++
+ 4 files changed, 263 insertions(+), 1 deletion(-)
+ create mode 100755 testsuite/ssl_client/ssl_client-hello_request-openssl
+ create mode 100755 testsuite/ssl_server/ssl_server-renegotiation-openssl
+ create mode 100755 testsuite/uhttpd/uhttpd-tls-renegotiation-openssl
+
+diff --git a/networking/tls.c b/networking/tls.c
+index a24c87cb8..7cb7b1d87 100644
+--- a/networking/tls.c
++++ b/networking/tls.c
+@@ -1342,6 +1342,23 @@ static int tls_process_buffered_record(tls_state_t *tls, const char *expected)
+ /* HANDSHAKE HASH: */
+ 	// && do_we_know_which_hash_to_use /* server_hello() might not know it in the future! */
+ 	) {
++		if (!tls->hsd) {
++			/* The handshake is over, and we do not renegotiate.
++			 * RFC 5246 7.4.1.1: HelloRequest "MAY be ignored by
++			 * the client". It is four zero bytes: if it is split
++			 * or repeated, records still have only zero bytes.
++			 */
++			uint8_t *p = tls->inbuf + RECHDR_LEN;
++			int n = 0;
++#if TLS_SERVER
++			if (!tls->server_ctx) /* are we a client? */
++#endif
++				while (n < sz && p[n] == 0)
++					n++;
++			if (n == 0 || n != sz)
++				bad_record_die(tls, expected, sz);
++			return sz;
++		}
+ 		hash_handshake(tls, "<< hash:%s", tls->inbuf + RECHDR_LEN, sz);
+ 	}
+ 	dbg("got block len:%u", sz);
+@@ -2649,7 +2666,9 @@ void FAST_FUNC tls_run_copy_loop(tls_state_t *tls, unsigned flags)
+ 				//continue;
+ 				break;
+ 			}
+-			if (tls->inbuf[0] != RECORD_TYPE_APPLICATION_DATA)
++			if (tls->inbuf[0] == RECORD_TYPE_HANDSHAKE)
++				nread = 0; /* HelloRequest: ignore */
++			else if (tls->inbuf[0] != RECORD_TYPE_APPLICATION_DATA)
+ 				bad_record_die(tls, "encrypted data", nread);
+ 			xwrite(STDOUT_FILENO, tls->inbuf + RECHDR_LEN, nread);
+ 			/* We may already have a complete next record buffered,
+diff --git a/testsuite/ssl_client/ssl_client-hello_request-openssl b/testsuite/ssl_client/ssl_client-hello_request-openssl
+new file mode 100755
+index 000000000..ce4bff59c
+--- /dev/null
++++ b/testsuite/ssl_client/ssl_client-hello_request-openssl
+@@ -0,0 +1,79 @@
++#!/bin/sh
++# FEATURE: CONFIG_SSL_CLIENT
++
++# A server can ask for a renegotiation at any time, with a HelloRequest.
++# ssl_client does not renegotiate, and ignores it (RFC 5246 7.4.1.1):
++# data must still go in both directions.
++
++# If run by "runtest ssl_client", the script is run in .tmpdir.APPLET/
++# The output (stdout+err) goes to .tmpdir.APPLET/TESTNAME.stdout.txt
++# Under "runtest ssl_client", "set -e" is active, let's set it unconditionally:
++set -e
++
++die() { printf '%s\n' "${0##*/}: $*" >&2; exit 1; }
++
++# If run as "sh [-x] testsuite/APPLET/THIS_TEST", use busybox from cwd:
++if test -x ./busybox; then
++	bb="$PWD/busybox"
++else
++	bb=`command -v busybox` || die "No busybox"
++	echo "Testing this busybox binary: $bb"
++fi
++"$bb" ssl_client --help >/dev/null || die "No ssl_client applet"
++command -v openssl >/dev/null || die "openssl binary needed for TLS interop tests"
++
++# Prep
++testdir="${0##*/}.testdir"
++rm -rf "$testdir"
++mkdir -p "$testdir/bin"
++cd "$testdir"
++ln -s -- "$bb" bin/busybox
++ln -s -- "$bb" bin/ssl_client
++export PATH="$PWD/bin:$PATH"
++
++# TLS needs TCP: pick a port unlikely to clash (sequential test runs)
++PORT=$((15000 + $$ % 5000))
++
++# wait_for REGEX FILE: up to 5 seconds
++wait_for() {
++	n=0
++	until grep -q -- "$1" "$2"; do
++		n=$((n + 1))
++		test $n -lt 50 || return 1
++		sleep 0.1
++	done
++}
++
++# Startup
++openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=localhost \
++	-keyout key.pem -out cert.pem 2>/dev/null || die "Can't create a certificate"
++mkfifo server.fifo client.fifo
++exec 3<>server.fifo 4<>client.fifo
++openssl s_server -accept 127.0.0.1:$PORT -tls1_2 -msg -cert cert.pem -key key.pem \
++	<server.fifo >s_server.log 2>&1 3<&- 4<&- &
++SPID=$!
++trap 'kill $SPID $CPID 2>/dev/null' EXIT
++wait_for ACCEPT s_server.log || die "s_server does not start"
++ssl_client 127.0.0.1:$PORT <client.fifo >RESPONSE.log 3<&- 4<&- &
++CPID=$!
++
++# Tests
++echo one >&4
++wait_for '^one$' s_server.log || die "FAIL: no data from ssl_client"
++# s_server takes this as a command: renegotiate
++echo r >&3
++wait_for HelloRequest s_server.log || die "s_server did not send HelloRequest"
++echo two >&3
++wait_for '^two$' RESPONSE.log || die "FAIL: no data from s_server after HelloRequest"
++echo three >&4
++wait_for '^three$' s_server.log || die "FAIL: no data from ssl_client after HelloRequest"
++# s_server command: close the connection and quit
++echo Q >&3
++wait $CPID || die "FAIL: ssl_client's exit status is $?"
++
++echo "PASS: ${0##*/}"
++
++# Cleanup
++wait
++trap - EXIT
++true
+diff --git a/testsuite/ssl_server/ssl_server-renegotiation-openssl b/testsuite/ssl_server/ssl_server-renegotiation-openssl
+new file mode 100755
+index 000000000..e84a3a698
+--- /dev/null
++++ b/testsuite/ssl_server/ssl_server-renegotiation-openssl
+@@ -0,0 +1,79 @@
++#!/bin/sh
++# FEATURE: CONFIG_TCPSVD CONFIG_CAT
++
++# ssl_server does not renegotiate: when a client tries,
++# it must end the connection with an error, and not crash.
++
++# If run by "runtest ssl_server", the script is run in .tmpdir.APPLET/
++# The output (stdout+err) goes to .tmpdir.APPLET/TESTNAME.stdout.txt
++# Under "runtest ssl_server", "set -e" is active, let's set it unconditionally:
++set -e
++
++die() { printf '%s\n' "${0##*/}: $*" >&2; exit 1; }
++
++# If run as "sh [-x] testsuite/APPLET/THIS_TEST", use busybox from cwd:
++if test -x ./busybox; then
++	bb="$PWD/busybox"
++else
++	bb=`command -v busybox` || die "No busybox"
++	echo "Testing this busybox binary: $bb"
++fi
++"$bb" ssl_server --help >/dev/null || die "No ssl_server applet"
++"$bb" tcpsvd --help >/dev/null || die "No tcpsvd applet"
++command -v openssl >/dev/null || die "openssl binary needed for TLS interop tests"
++
++# Prep
++testdir="${0##*/}.testdir"
++rm -rf "$testdir"
++mkdir -p "$testdir/bin"
++cd "$testdir"
++ln -s -- "$bb" bin/busybox
++ln -s -- "$bb" bin/ssl_server
++ln -s -- "$bb" bin/tcpsvd
++ln -s -- "$bb" bin/cat
++export PATH="$PWD/bin:$PATH"
++
++# TLS needs TCP: pick a port unlikely to clash (sequential test runs)
++PORT=$((15000 + $$ % 5000))
++
++# wait_for REGEX FILE: up to 5 seconds
++wait_for() {
++	n=0
++	until grep -q -- "$1" "$2"; do
++		n=$((n + 1))
++		test $n -lt 50 || return 1
++		sleep 0.1
++	done
++}
++
++# Startup
++openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=localhost \
++	-keyout key.pem -out cert.pem 2>/dev/null || die "Can't create a certificate"
++cat key.pem cert.pem >test.pem
++mkfifo client.fifo
++exec 3<>client.fifo
++tcpsvd -v 127.0.0.1 $PORT ssl_server -f test.pem cat >server.log 2>&1 3<&- &
++SPID=$!
++trap 'kill $SPID $CPID 2>/dev/null' EXIT
++wait_for listening server.log || die "tcpsvd does not start"
++openssl s_client -connect 127.0.0.1:$PORT -tls1_2 \
++	<client.fifo >RESPONSE.log 2>&1 3<&- &
++CPID=$!
++
++# Tests
++echo one >&3
++wait_for '^one$' RESPONSE.log || die "FAIL: no data from ssl_server"
++# s_client takes this as a command: renegotiate
++echo R >&3
++# tcpsvd logs how ssl_server ends
++wait_for ' end [0-9]* ' server.log || die "FAIL: the connection did not end"
++grep -q ' end [0-9]* exit 1' server.log \
++	|| { cat server.log; die "FAIL: ssl_server did not exit with an error"; }
++
++echo "PASS: ${0##*/}"
++
++# Cleanup
++kill $SPID $CPID 2>/dev/null || true
++wait
++trap - EXIT
++true
+diff --git a/testsuite/uhttpd/uhttpd-tls-renegotiation-openssl b/testsuite/uhttpd/uhttpd-tls-renegotiation-openssl
+new file mode 100755
+index 000000000..ab3355e38
+--- /dev/null
++++ b/testsuite/uhttpd/uhttpd-tls-renegotiation-openssl
+@@ -0,0 +1,85 @@
++#!/bin/sh
++# FEATURE: CONFIG_FEATURE_UHTTPD_HTTPS
++
++# uhttpd does not renegotiate: when a client tries, uhttpd must close
++# its connection, and other connections to the same worker go on.
++
++# If run by "runtest uhttpd", the script is run in .tmpdir.APPLET/
++# The output (stdout+err) goes to .tmpdir.APPLET/TESTNAME.stdout.txt
++# Under "runtest uhttpd", "set -e" is active, let's set it unconditionally:
++set -e
++
++die() { printf '%s\n' "${0##*/}: $*" >&2; exit 1; }
++
++# If run as "sh [-x] testsuite/APPLET/THIS_TEST", use busybox from cwd:
++if test -x ./busybox; then
++	bb="$PWD/busybox"
++else
++	bb=`command -v busybox` || die "No busybox"
++	echo "Testing this busybox binary: $bb"
++fi
++"$bb" uhttpd --help >/dev/null || die "No uhttpd applet"
++command -v openssl >/dev/null || die "openssl binary needed for TLS interop tests"
++
++# Prep
++testdir="${0##*/}.testdir"
++rm -rf "$testdir"
++mkdir -p "$testdir/bin"
++cd "$testdir"
++ln -s -- "$bb" bin/busybox
++ln -s -- "$bb" bin/uhttpd
++export PATH="$PWD/bin:$PATH"
++
++# TLS needs TCP: pick a port unlikely to clash (sequential test runs)
++PORT=$((15000 + $$ % 5000))
++
++# wait_for REGEX FILE: up to 5 seconds
++wait_for() {
++	n=0
++	until grep -q -- "$1" "$2"; do
++		n=$((n + 1))
++		test $n -lt 50 || return 1
++		sleep 0.1
++	done
++}
++
++# Startup
++openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=localhost \
++	-keyout key.pem -out cert.pem 2>/dev/null || die "Can't create a certificate"
++mkdir http
++echo Hello >http/hello.txt
++mkfifo 1.fifo 2.fifo
++exec 3<>1.fifo 4<>2.fifo
++uhttpd --workers 1 -f -v -h http -T 20 -s 127.0.0.1:$PORT -C cert.pem -K key.pem \
++	>uhttpd.log 2>&1 3<&- 4<&- &
++UHPID=$!
++trap 'kill $UHPID $C1PID $C2PID 2>/dev/null' EXIT
++sleep 0.2
++
++# Tests
++# Connection 1 is in the middle of a request...
++openssl s_client -connect 127.0.0.1:$PORT -tls1_2 <1.fifo >RESPONSE.log 2>&1 3<&- 4<&- &
++C1PID=$!
++wait_for 'Verify return code' RESPONSE.log || die "s_client handshake failed"
++printf 'GET /hello.txt HTTP/1.1\r\n' >&3
++# ...when connection 2 tries to renegotiate (s_client takes R as a command)
++openssl s_client -connect 127.0.0.1:$PORT -tls1_2 <2.fifo >s_client.log 2>&1 3<&- 4<&- &
++C2PID=$!
++wait_for 'Verify return code' s_client.log || die "s_client handshake failed"
++echo R >&4
++wait_for 'bad TLS record' uhttpd.log || { cat uhttpd.log; die "FAIL: renegotiation was not refused"; }
++wait $C2PID || true # an error is fine, but it must see that the connection is closed
++
++printf 'Host: localhost\r\nConnection: close\r\n\r\n' >&3
++wait_for '^Hello$' RESPONSE.log || { cat uhttpd.log; die "FAIL: no response on the other connection"; }
++wait $C1PID || die "FAIL: s_client's exit status is $?"
++
++echo "PASS: ${0##*/}"
++
++# Cleanup
++kill "$UHPID"
++wait
++trap - EXIT
++u=`pidof uhttpd` || true # for set -e
++test "$u" && echo "uhttpd process(es) still exist? pids: $u"
++true

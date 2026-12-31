@@ -1,0 +1,66 @@
+From de6337914d2b3a64c85d67045dd627cb6a691b27 Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Sun, 27 Dec 2026 19:25:52 +0000
+Subject: [PATCH] cpio: list hardlinks without data in -t and -v
+
+In a newc archive, the data of hardlinked files comes with the last
+link, and the other links have none. get_header_cpio() puts those on a
+list, to create them at the end of the archive, and returned without
+listing them, so "cpio -t" and "cpio -v" did not show them (a TODO said
+so).
+
+List them when they are seen, in archive order, as GNU cpio does; they
+are still created at the end. The "cpio lists hardlinks" test now
+passes and is no longer a known bug.
+
+function                                             old     new   delta
+get_header_cpio                                     1003    1023     +20
+------------------------------------------------------------------------------
+(add/remove: 0/0 grow/shrink: 1/0 up/down: 20/0)               Total: 20 bytes
+
+Assisted-by: Claude Code (Claude Opus 5.5)
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ archival/libarchive/get_header_cpio.c | 5 ++++-
+ testsuite/cpio.tests                  | 4 ----
+ 2 files changed, 4 insertions(+), 5 deletions(-)
+
+diff --git a/archival/libarchive/get_header_cpio.c b/archival/libarchive/get_header_cpio.c
+index 63a0b6d8a..2bf388631 100644
+--- a/archival/libarchive/get_header_cpio.c
++++ b/archival/libarchive/get_header_cpio.c
+@@ -111,8 +111,11 @@ char FAST_FUNC get_header_cpio(archive_handle_t *archive_handle)
+ 		if (size == 0) {
+ 			new->next = archive_handle->cpio__hardlinks_to_create;
+ 			archive_handle->cpio__hardlinks_to_create = new;
++			/* It is created later, but list it (cpio -t/-v) now,
++			 * in archive order */
++			if (archive_handle->filter(archive_handle) == EXIT_SUCCESS)
++				archive_handle->action_header(archive_handle);
+ 			return EXIT_SUCCESS; /* Skip this one */
+-			/* TODO: this breaks cpio -t (it does not show hardlinks) */
+ 		}
+ 		new->next = archive_handle->cpio__created_hardlinks;
+ 		archive_handle->cpio__created_hardlinks = new;
+diff --git a/testsuite/cpio.tests b/testsuite/cpio.tests
+index ecb947d46..0bb6af4d6 100755
+--- a/testsuite/cpio.tests
++++ b/testsuite/cpio.tests
+@@ -46,9 +46,6 @@ ls -ln cpio.testdir | $FILTER_LS" \
+ SKIP=
+ 
+ 
+-test x"$SKIP_KNOWN_BUGS" = x"" && {
+-# Currently fails. Numerous buglets: "1 blocks" versus "1 block",
+-# does not list cpio.testdir/x and cpio.testdir/y
+ testing "cpio lists hardlinks" \
+ "$ECHO -ne '$hexdump' | bzcat | cpio -t 2>&1; echo \$?" \
+ "\
+@@ -58,7 +55,6 @@ cpio.testdir/y
+ 1 blocks
+ 0
+ " "" ""
+-}
+ 
+ 
+ # More complex case

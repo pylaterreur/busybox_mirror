@@ -1,0 +1,57 @@
+From a54babf24e11ba7f4dacf7a4c9338eed5626b613 Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Sun, 27 Dec 2026 09:04:40 +0000
+Subject: [PATCH] update_passwd: treat only a missing /etc/shadow as no shadow
+ file
+
+update_passwd() returns 0, "no shadow file", whenever it cannot open
+/etc/shadow, not only when the file does not exist. passwd and
+chpasswd then put the new password hash into /etc/passwd, which
+everybody can read, and report success, while /etc/shadow keeps the
+old entry. That happens e.g. when /etc/shadow is immutable or on a
+read-only mount and /etc/passwd is writable:
+
+  # chattr +i /etc/shadow
+  # echo bbtest:Bb-Test-5678 | chpasswd
+  chpasswd: password for 'bbtest' changed
+  # grep bbtest /etc/passwd
+  bbtest:bNGlxX2m7MCUc:1000:1000::/home/bbtest:/bin/sh
+
+Return 0 only when fopen() fails with ENOENT, and report other errors
+as for the other files. passwd and chpasswd then fail, and deluser
+reports that it could not remove the user from /etc/shadow instead of
+leaving the entry there silently.
+
+function                                             old     new   delta
+update_passwd                                       1466    1477     +11
+------------------------------------------------------------------------------
+(add/remove: 0/0 grow/shrink: 1/0 up/down: 11/0)               Total: 11 bytes
+
+Assisted-by: Claude Code (Claude Opus 5.5)
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ libbb/update_passwd.c | 9 ++++-----
+ 1 file changed, 4 insertions(+), 5 deletions(-)
+
+diff --git a/libbb/update_passwd.c b/libbb/update_passwd.c
+index b8a47dc5a..a129c9942 100644
+--- a/libbb/update_passwd.c
++++ b/libbb/update_passwd.c
+@@ -122,13 +122,12 @@ int FAST_FUNC update_passwd(const char *filename,
+ 	sfx_char = &fnamesfx[strlen(fnamesfx)-1];
+ 	name_colon = xasprintf("%s:", name ? name : "");
+ 
+-	if (shadow)
+-		old_fp = fopen(filename, "r+");
+-	else
+-		old_fp = fopen_or_warn(filename, "r+");
++	old_fp = fopen(filename, "r+");
+ 	if (!old_fp) {
+-		if (shadow)
++		if (shadow && errno == ENOENT)
+ 			ret = 0; /* missing shadow is not an error */
++		else
++			bb_simple_perror_msg(filename);
+ 		goto free_mem;
+ 	}
+ 	old_fd = fileno(old_fp);

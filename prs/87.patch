@@ -1,0 +1,192 @@
+From 791577afe1c577a15b3ffb613ad2682cfd9f20fd Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Wed, 30 Dec 2026 11:15:35 +0000
+Subject: [PATCH 1/3] testsuite: tar.tests: do not use /tmp/passwd in the
+ symlink attack tests
+
+"tar does not extract into symlinks" and the -k test extract a symlink
+to /tmp/passwd and then a file named like the symlink, and check that
+/tmp/passwd stays empty. They create /tmp/passwd and leave it there.
+When it belongs to another user, both tests fail: a normal user can't
+write to root's, and with fs.protected_regular set (1 by systemd, 2 on
+Ubuntu 26.04), root can't open a normal user's with O_CREAT either, as
+it is in a sticky world-writable directory. So the tests fail as root
+after a normal user ran them, and the other way round.
+
+Build the archive in the test instead, with the symlink pointing into a
+new mktemp -d directory, which is removed at the end. The tests no
+longer need uudecode and bzip2, but need tar -c.
+
+Assisted-by: Claude Code (Claude Opus 5.5)
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ testsuite/tar.tests | 46 ++++++++++++++++++++-------------------------
+ 1 file changed, 20 insertions(+), 26 deletions(-)
+
+diff --git a/testsuite/tar.tests b/testsuite/tar.tests
+index 40ff49477..fda34d8b8 100755
+--- a/testsuite/tar.tests
++++ b/testsuite/tar.tests
+@@ -289,51 +289,45 @@ SKIP=
+ cd .. || exit 1; rm -rf tar.tempdir 2>/dev/null
+ 
+ mkdir tar.tempdir && cd tar.tempdir || exit 1
+-# attack.tar.bz2 has symlink pointing to a system file
++# The archive has a symlink pointing to a system file (here: a file
++# in a new temporary directory, so that runs by other users
++# do not get in the way)
+ # followed by a regular file with the same name
+ # containing "root::0:0::/root:/bin/sh":
+-#  lrwxrwxrwx root/root passwd -> /tmp/passwd
+-#  -rw-r--r-- root/root passwd
++#  lrwxrwxrwx passwd -> $T/passwd
++#  -rw-r--r-- passwd
+ # naive tar implementation may end up creating the symlink
+ # and then writing into it.
+ # The correct implementation unlinks target before
+ # creating the second file.
+-# We test that /tmp/passwd remains empty:
+-optional UUDECODE FEATURE_TAR_AUTODETECT FEATURE_SEAMLESS_BZ2
++# We test that $T/passwd remains empty:
++mk_attack_tar() {
++	T=$(mktemp -d) || return
++	>"$T/passwd" && ln -s "$T/passwd" passwd && tar cf a.tar passwd && rm passwd &&
++	echo "root::0:0::/root:/bin/sh" >passwd && tar cf b.tar passwd && rm passwd &&
++	{ dd if=a.tar bs=512 count=1 2>/dev/null; cat b.tar; } >input
++}
++optional FEATURE_TAR_CREATE
+ testing "tar does not extract into symlinks" "\
+->>/tmp/passwd && uudecode -o input && tar xf input 2>&1 && rm passwd; cat /tmp/passwd; echo \$?
++mk_attack_tar && tar xf input 2>&1 | sed \"s|\$T|T|\"; cat \$T/passwd; echo \$?; rm -r \$T
+ " "\
+-tar: can't create symlink 'passwd' to '/tmp/passwd': File exists
++tar: can't create symlink 'passwd' to 'T/passwd': File exists
+ 0
+ " \
+-"" "\
+-begin-base64 644 attack.tar.bz2
+-QlpoOTFBWSZTWRVn/bIAAKt7hMqwAEBAAP2QAhB0Y96AAACACCAAlISgpqe0
+-po0DIaDynqAkpDRP1ANAhiYNSPR8VchKhAz0AK59+DA6FcMKBggOARIJdVHL
+-DGllrjs20ATUgR1HmccBX3EhoMnpMJaNyggmxgLDMz54lBnBTJO/1L1lbMS4
+-l4/V8LDoe90yiWJhOJvIypgEfxdyRThQkBVn/bI=
+-====
+-"
++"" ""
+ SKIP=
+ cd .. || exit 1; rm -rf tar.tempdir 2>/dev/null
+ 
+ mkdir tar.tempdir && cd tar.tempdir || exit 1
+ # And same with -k
+-optional UUDECODE FEATURE_TAR_AUTODETECT FEATURE_SEAMLESS_BZ2
++optional FEATURE_TAR_CREATE
+ testing "tar -k does not extract into symlinks" "\
+->>/tmp/passwd && uudecode -o input && tar xf input -k 2>&1 && rm passwd; cat /tmp/passwd; echo \$?
++mk_attack_tar && tar xf input -k 2>&1 | sed \"s|\$T|T|\"; cat \$T/passwd; echo \$?; rm -r \$T
+ " "\
+-tar: can't create symlink 'passwd' to '/tmp/passwd': File exists
++tar: can't create symlink 'passwd' to 'T/passwd': File exists
+ 0
+ " \
+-"" "\
+-begin-base64 644 attack.tar.bz2
+-QlpoOTFBWSZTWRVn/bIAAKt7hMqwAEBAAP2QAhB0Y96AAACACCAAlISgpqe0
+-po0DIaDynqAkpDRP1ANAhiYNSPR8VchKhAz0AK59+DA6FcMKBggOARIJdVHL
+-DGllrjs20ATUgR1HmccBX3EhoMnpMJaNyggmxgLDMz54lBnBTJO/1L1lbMS4
+-l4/V8LDoe90yiWJhOJvIypgEfxdyRThQkBVn/bI=
+-====
+-"
++"" ""
+ SKIP=
+ cd .. || exit 1; rm -rf tar.tempdir 2>/dev/null
+ 
+
+From 11ba9516bfef57455ebcb2020fa874bc117a2a79 Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Wed, 30 Dec 2026 11:15:45 +0000
+Subject: [PATCH 2/3] testsuite: mount.tests: unmount z1 lazily in the "mount
+ RO loop" test
+
+"mount RO loop" mounts an ext2 image in a tmpfs z1 on z2 with -o loop,
+unmounts z2 with umount -d, then z1. When umount -d z2 returns, the
+loop device can still be bound to z1/e2img: mount sets loop devices up
+with LO_FLAGS_AUTOCLEAR, so that it lets go of e2img at its last close,
+and systemd-udevd, which probes the device when it is set up, may
+still have it open. z1 is then busy and its umount fails. As root on
+Ubuntu 26.04 (Linux 7.0), the test failed 59 of 60 times, and none of
+30 with systemd-udevd stopped.
+
+Unmount z1 with umount -l: it is detached at once, and gone when the
+loop device lets go of e2img. The code which tried again after a
+second if the test failed is no longer needed.
+
+Assisted-by: Claude Code (Claude Opus 5.5)
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ testsuite/mount.tests | 19 ++++---------------
+ 1 file changed, 4 insertions(+), 15 deletions(-)
+
+diff --git a/testsuite/mount.tests b/testsuite/mount.tests
+index 7370805cd..17ec26b6b 100755
+--- a/testsuite/mount.tests
++++ b/testsuite/mount.tests
+@@ -104,24 +104,13 @@ mount -r -o loop -t ext2 z1/e2img z2       || { echo 'mount -r -o loop error'; e
+ mount -o remount,ro z1                     || { echo 'mount -o remount,ro error'; exit 1; }
+ )
+ umount -d mount.dir/z2
+-##sleep 0.1
+-umount -d mount.dir/z1
++# z1/e2img can keep z1 busy for a moment after umount -d of z2:
++# the loop device lets go of it at its last close, and udev may
++# still have it open (it probes the device when it is set up)
++umount -l mount.dir/z1
+ rm -rf mount.dir
+ echo DONE
+ " \
+ "DONE\n" "" ""
+ 
+-# On 5.18.0, "umount -d mount.dir/z1" above fails.
+-# (It would work with "sleep 0.1" - looks like z1/e2img
+-# is momentarily keeping z1 mountpoint busy, even though
+-# the "umount" which freed z1/e2img from being the base
+-# of z2 mountpoint has returned).
+-# Fixing the mess if it did fail:
+-if test -d mount.dir/z1; then
+-	ls -ld mount.dir/z1/* mount.dir/z1
+-	sleep 1
+-	umount -d mount.dir/z1
+-	rmdir mount.dir/z1 mount.dir
+-fi
+-
+ exit $FAILCOUNT
+
+From f90d6d0ef688eb804d26a3adead870b47761b05a Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Wed, 30 Dec 2026 09:48:55 +0000
+Subject: [PATCH 3/3] testsuite: dpkg-deb.tests: sort what find lists
+
+find lists the entries of a directory in the order readdir() returns
+them, which depends on the file system: on ext4, for example, it is
+the order of the hashes of the names, with a hash seed which differs
+from one file system to the other. So "dpkg-deb -e" fails on the file
+systems where find lists DEBIAN/md5sums before DEBIAN/control.
+Sort its output.
+
+Assisted-by: Claude Code (Claude Opus 5.5)
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ testsuite/dpkg-deb.tests | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/testsuite/dpkg-deb.tests b/testsuite/dpkg-deb.tests
+index 711b27b9f..46ccfbd80 100755
+--- a/testsuite/dpkg-deb.tests
++++ b/testsuite/dpkg-deb.tests
+@@ -50,7 +50,7 @@ Description: example package not based on GNU hello.
+ (set -e; mk_hello_deb) && {
+ 
+ testing "dpkg-deb -e" \
+-	'dpkg-deb -e hello.deb; echo $?; find DEBIAN; rm -rf DEBIAN' \
++	'dpkg-deb -e hello.deb; echo $?; find DEBIAN | sort; rm -rf DEBIAN' \
+ 	"\
+ 0
+ DEBIAN

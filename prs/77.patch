@@ -1,0 +1,210 @@
+From 95244b293bbe1999a50a193b80b53dd239a0d712 Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Sun, 27 Dec 2026 17:33:49 +0000
+Subject: [PATCH 1/2] tls: fix the borrow in s_pstm_sub()
+
+When a has more digits than b, the second loop of s_pstm_sub() takes
+the borrow for the next digit as t >> DIGIT_BIT, without the "& 1" of
+the first loop. After a zero digit that is 0xffffffff instead of 1,
+and the digits above come out wrong: 5 * 2^128 - 1 got 6 instead of 4
+in its top digit.
+
+pstm_div() runs into this, and with it pstm_mod(), pstm_mulmod() and
+pstm_exptmod(). It gives the wrong pstm_exptmod() results of
+CVE-2016-6887 and CVE-2016-8671, which were reported for MatrixSSL
+and which BusyBox's copy of the code gives too. MatrixSSL 3.8.7
+replaced pstm_div() with a bit-by-bit division, which does not run
+into it, but here that takes 3.4 times as many instructions for an
+RSA-2048 public key operation, and 11% more for a signature.
+
+Mask the borrow in the second loop as well. Add unit tests
+(CONFIG_UNIT_TEST) for the subtraction above and for the two
+pstm_exptmod() inputs of the CVEs, from Hanno Boeck.
+
+function                                             old     new   delta
+s_pstm_sub                                           202     205      +3
+------------------------------------------------------------------------------
+(add/remove: 0/0 grow/shrink: 1/0 up/down: 3/0)                 Total: 3 bytes
+
+Assisted-by: Claude Code (Claude Opus 5.5)
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ networking/tls_pstm.c | 90 ++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 89 insertions(+), 1 deletion(-)
+
+diff --git a/networking/tls_pstm.c b/networking/tls_pstm.c
+index 99929031d..6b0a88eda 100644
+--- a/networking/tls_pstm.c
++++ b/networking/tls_pstm.c
+@@ -729,7 +729,7 @@ int32 FAST_FUNC s_pstm_sub(pstm_int *a, pstm_int *b, pstm_int *c)
+ 	for (; x < a->used; x++) {
+ 		t = ((pstm_word)a->dp[x]) - t;
+ 		c->dp[x] = (pstm_digit)t;
+-		t = (t >> DIGIT_BIT);
++		t = (t >> DIGIT_BIT)&1; //bbox: "&1" was missing
+ 	}
+ 	for (; x < oldused; x++) {
+ 		c->dp[x] = 0;
+@@ -2304,5 +2304,93 @@ LBL_X: pstm_clear(&x);
+ }
+ #endif //UNUSED
+ 
++#if ENABLE_UNIT_TEST
++static void pstm_from_hex(pstm_int *a, const char *hex)
++{
++	uint8_t buf[200];
++	int len = (uint8_t*)hex2bin((char*)buf, hex, sizeof(buf)) - buf;
++
++	pstm_init_for_read_unsigned_bin(NULL, a, len);
++	pstm_read_unsigned_bin(a, buf, len);
++}
++
++BBUNIT_DEFINE_TEST(pstm_sub)
++{
++	pstm_int a, b, c, want;
++
++	/* 5 * 2^128 - 1: the borrow goes through zero digits */
++	pstm_from_hex(&a, "0500000000000000000000000000000000");
++	pstm_from_hex(&b, "01");
++	pstm_from_hex(&want, "04ffffffffffffffffffffffffffffffff");
++	pstm_from_hex(&c, "00");
++	BBUNIT_ASSERT_EQ(PSTM_OKAY, pstm_sub(&a, &b, &c));
++	BBUNIT_ASSERT_EQ(PSTM_EQ, pstm_cmp(&c, &want));
++
++	BBUNIT_ENDTEST;
++}
++
++/* Inputs for which pstm_exptmod() gave wrong results, from
++ * Hanno Boeck's https://github.com/hannob/bignum-fuzz (CC0)
++ */
++static const char *const pstm_exptmod_tests[][4] = {
++	{ /* CVE-2016-6887: g, x, p, g^x mod p */
++		"2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f00000000000000000000000000000000"
++		"00dfff0000000000000000000000000000000000000000000000000000000000"
++		"000000400000c7000000000000f8000000000000002f2f2f2f2f2f2f2f2f2f2f"
++		"2f2f2f2f2f2f2f2d2f2f2f2f2f2f2f2f2f2f2f2f382f2f2f2f2f2f2f2f2f2f2f"
++		"2f2f2f2f2f3e2f2f2f2f2f2f2f2f3d2f2fffffff7f2f2f282f2f",
++		"2f2f2f2f2f2f2f2f2f2f2f2f322f2f2f",
++		"2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f00000000000000000000000000000000"
++		"2f2f2f2f0000002f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f000000000000000000"
++		"0000fdffffff002f2f2f2f0000000000000000000000000000000000000d0013"
++		"c4bb83590006e077aa2f2f2f2f2f222f2f",
++		"0e44dbf77e532e83f75480d9504af0df6775bb3ee24384c1e736c73d5480cc5a"
++		"6985a416e94e33fcccc05b09c9fcc9e1eff0e69322a73ccbee61dc6aaf3383a5"
++		"eec4fbd27ea6fbfb25218489f76116a0fba88a7ed4d519b8989513711252c63a"
++		"e03d26b3c3f6023f00f45d7edd80b8b2eb",
++	},
++	{ /* CVE-2016-8671: g, x, p, g^x mod p */
++		"e700000000000000000000000080000000000000000000000000000000000000"
++		"00000000000000000000000000000000000000000000000000040000000000ff"
++		"00000000000000000000000000000000000000000000ffff0000000000000000"
++		"0000000000000000000100ffffffe10000000000400014000000000000000000"
++		"0074000000000000000000000000000000000000000000000000000000000000"
++		"0000000000000000000000000000000000000000000000000000000000000000"
++		"b7cc030000",
++		"0c00000000000000000000000000000000000000000000000000000000000000"
++		"000000000000000000000000000000000000",
++		"e700000000000000000000000080000000000000000000000000000000000000"
++		"000000000000000000000000000000000000000000000000ccb96c00000000ff",
++		"d508a6ca98bf4a32aa6d6f7a4f305f5a774e897165a8a0ed03c7849b40604995"
++		"7eb000b3c38bb1520154c88995a80486e90d6d6ce4595d1216e3ccc8e1b1dd47",
++	},
++};
++
++BBUNIT_DEFINE_TEST(pstm_exptmod)
++{
++	unsigned i;
++
++	for (i = 0; i < ARRAY_SIZE(pstm_exptmod_tests); i++) {
++		const char *const *v = pstm_exptmod_tests[i];
++		pstm_int g, x, p, y, want;
++
++		pstm_from_hex(&g, v[0]);
++		pstm_from_hex(&x, v[1]);
++		pstm_from_hex(&p, v[2]);
++		pstm_from_hex(&want, v[3]);
++		pstm_from_hex(&y, "00");
++		BBUNIT_ASSERT_EQ(PSTM_OKAY, pstm_exptmod(NULL, &g, &x, &p, &y));
++		BBUNIT_ASSERT_EQ(PSTM_EQ, pstm_cmp(&y, &want));
++		pstm_clear(&g);
++		pstm_clear(&x);
++		pstm_clear(&p);
++		pstm_clear(&y);
++		pstm_clear(&want);
++	}
++
++	BBUNIT_ENDTEST;
++}
++#endif
++
+ #endif /* !DISABLE_PSTM */
+ /******************************************************************************/
+
+From 03d3c597f648be7065d473c645ae10a984cfb36b Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Sun, 27 Dec 2026 19:02:39 +0000
+Subject: [PATCH 2/2] tls: do not read past the digits of the shorter operand
+ in s_pstm_add()
+
+s_pstm_add() takes a digit of an operand as 0 only past its used digit
+count: "if (a->used < x)" reads a->dp[a->used] when x == a->used. That
+digit is not part of the number, and when the operand fills its
+allocation it is past the end of it, a heap over-read (AddressSanitizer
+reports it). MatrixSSL 3.8.3 has "<=" in both tests, this file comes
+from 3.7.2b.
+
+The new unit test adds 2^128 and 1, with the 1 in an allocation of one
+digit followed by a nonzero digit, in both orders.
+
+Assisted-by: Claude Code (Claude Opus 5.5)
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ networking/tls_pstm.c | 24 ++++++++++++++++++++++--
+ 1 file changed, 22 insertions(+), 2 deletions(-)
+
+diff --git a/networking/tls_pstm.c b/networking/tls_pstm.c
+index 6b0a88eda..971d74361 100644
+--- a/networking/tls_pstm.c
++++ b/networking/tls_pstm.c
+@@ -762,12 +762,12 @@ static int32 s_pstm_add(pstm_int *a, pstm_int *b, pstm_int *c)
+ 
+ 	t = 0;
+ 	for (x = 0; x < y; x++) {
+-		if (a->used < x) {
++		if (a->used <= x) { //bbox: "<=" was "<"
+ 			adp = 0;
+ 		} else {
+ 			adp = (pstm_word)a->dp[x];
+ 		}
+-		if (b->used < x) {
++		if (b->used <= x) { //bbox: "<=" was "<"
+ 			bdp = 0;
+ 		} else {
+ 			bdp = (pstm_word)b->dp[x];
+@@ -2329,6 +2329,26 @@ BBUNIT_DEFINE_TEST(pstm_sub)
+ 	BBUNIT_ENDTEST;
+ }
+ 
++BBUNIT_DEFINE_TEST(pstm_add)
++{
++	/* b fills its allocation: b_dp[1] is not part of it */
++	pstm_digit b_dp[2] = { 1, 0x55555555 };
++	pstm_int a, b, c, want;
++
++	b.dp = b_dp;
++	b.used = b.alloc = 1;
++	b.sign = PSTM_ZPOS;
++	pstm_from_hex(&a, "0100000000000000000000000000000000");
++	pstm_from_hex(&want, "0100000000000000000000000000000001");
++	pstm_from_hex(&c, "00");
++	BBUNIT_ASSERT_EQ(PSTM_OKAY, pstm_add(&a, &b, &c));
++	BBUNIT_ASSERT_EQ(PSTM_EQ, pstm_cmp(&c, &want));
++	BBUNIT_ASSERT_EQ(PSTM_OKAY, pstm_add(&b, &a, &c));
++	BBUNIT_ASSERT_EQ(PSTM_EQ, pstm_cmp(&c, &want));
++
++	BBUNIT_ENDTEST;
++}
++
+ /* Inputs for which pstm_exptmod() gave wrong results, from
+  * Hanno Boeck's https://github.com/hannob/bignum-fuzz (CC0)
+  */

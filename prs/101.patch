@@ -1,0 +1,402 @@
+From 9ebd0e8fa25274f9b7d40c6d6ead14df40d50f8d Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Thu, 31 Dec 2026 04:06:30 +0000
+Subject: [PATCH 1/4] tls: check the length of a supported_groups extension
+
+get_client_hello() took the length of the list out of a supported_groups
+extension without checking that the extension has these two bytes. If it
+is the last one, they are after the end of the message. If the message
+also fills the input buffer, which grows in steps of 2304 bytes, they are
+outside of the allocated memory.
+
+The two bytes are only compared with the length of the extension. So this
+is harmless with the usual allocators, but it can crash with one which
+places blocks before an unmapped page.
+
+The new test fails on master with CONFIG_DEBUG_SANITIZE.
+
+function                                             old     new   delta
+tls_handshake_server_step                           1911    1916      +5
+------------------------------------------------------------------------------
+(add/remove: 0/0 grow/shrink: 1/0 up/down: 5/0)                 Total: 5 bytes
+
+Assisted-by: Claude Code (Claude Opus 5.6)
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ networking/tls.c                              |  5 +-
+ .../ssl_server-short-supported_groups         | 49 +++++++++++++++++++
+ 2 files changed, 53 insertions(+), 1 deletion(-)
+ create mode 100755 testsuite/ssl_server/ssl_server-short-supported_groups
+
+diff --git a/networking/tls.c b/networking/tls.c
+index a24c87cb8..ef6ba1b3c 100644
+--- a/networking/tls.c
++++ b/networking/tls.c
+@@ -2818,8 +2818,11 @@ static int get_client_hello(tls_state_t *tls)
+ 
+ 		if (ext_type == 0x000a) { /* supported_groups */
+ 			/* Parse named curve list */
+-			int curve_list_len = (p[0] << 8) | p[1];
++			int curve_list_len;
+ 			dbg("Found supported_groups extension");
++			if (ext_len < 2)
++				return 0; /* malformed */
++			curve_list_len = (p[0] << 8) | p[1];
+ 			p += 2;
+ 			ext_len -= 2;
+ 			if (ext_len != curve_list_len || (ext_len & 1))
+diff --git a/testsuite/ssl_server/ssl_server-short-supported_groups b/testsuite/ssl_server/ssl_server-short-supported_groups
+new file mode 100755
+index 000000000..8175e3090
+--- /dev/null
++++ b/testsuite/ssl_server/ssl_server-short-supported_groups
+@@ -0,0 +1,49 @@
++#!/bin/sh
++
++# A ClientHello which ends with an empty supported_groups extension:
++# ssl_server must not read past the end of the message. Only a sanitizer
++# sees it (CONFIG_DEBUG_SANITIZE), and only if the message is just as long
++# as the input buffer: 2304 bytes, MAX_INBUF / 8 in networking/tls.c.
++# If that size changes, the lengths below must follow.
++
++# If run by "runtest ssl_server", the script is run in .tmpdir.APPLET/
++# The output (stdout+err) goes to .tmpdir.APPLET/TESTNAME.stdout.txt
++# Under "runtest ssl_server", "set -e" is active, let's set it unconditionally:
++set -e
++
++die() { printf '%s\n' "${0##*/}: $*" >&2; exit 1; }
++
++# If run as "sh [-x] testsuite/APPLET/THIS_TEST", use busybox from cwd:
++if test -x ./busybox; then
++	bb="$PWD/busybox"
++else
++	bb=`command -v busybox` || die "No busybox"
++	echo "Testing this busybox binary: $bb"
++fi
++"$bb" ssl_server --help >/dev/null || die "No ssl_server applet"
++command -v openssl >/dev/null || die "openssl binary needed to create a certificate"
++
++# Prep
++testdir="${0##*/}.testdir"
++rm -rf "$testdir"
++mkdir -p "$testdir"
++cd "$testdir"
++openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=localhost \
++	-keyout key.pem -out cert.pem 2>/dev/null || die "Can't create a certificate"
++cat key.pem cert.pem >test.pem
++
++{
++	# ClientHello: a record of 2304 bytes, TLS_RSA_WITH_AES_128_CBC_SHA256
++	printf '\026\003\001\010\373\001\000\010\367\003\003%032d\000\000\002\000\074\001\000' 0
++	# 2252 bytes of extensions: padding (2244 bytes), supported_groups
++	printf '\010\314\000\025\010\304%02244d\000\012\000\000' 0
++} >client.bin
++
++# Test
++# The extension is ignored. The error is that the client goes away.
++"$bb" ssl_server -f test.pem cat <client.bin >server.bin \
++	&& die "FAIL: no error"
++printf '\026\003\003' >EXPECTED.cmp
++head -c 3 server.bin | cmp - EXPECTED.cmp || die "FAIL: no ServerHello"
++
++echo "PASS: ${0##*/}"
+
+From 3bd4eafca0799d9a33bbe6b2f1932c83930c1fac Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Thu, 31 Dec 2026 04:06:44 +0000
+Subject: [PATCH 2/4] tls: check the length of the key in a server's
+ certificate
+
+find_key_in_der_cert() compared the start of the key with the key types
+which it knows, up to 13 bytes, without checking that the key is that
+long. If the certificate ends there, the rest is read after the end of
+the message. If the message also fills the input buffer, that is outside
+of the allocated memory.
+
+The bytes are only compared. So this is harmless with the usual
+allocators, but it can crash with one which places blocks before an
+unmapped page.
+
+The new test fails on master with CONFIG_DEBUG_SANITIZE.
+
+function                                             old     new   delta
+tls_handshake                                       1872    1888     +16
+------------------------------------------------------------------------------
+(add/remove: 0/0 grow/shrink: 1/0 up/down: 16/0)               Total: 16 bytes
+
+Assisted-by: Claude Code (Claude Opus 5.6)
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ networking/tls.c                              |  3 ++
+ .../ssl_client/ssl_client-short-key-in-cert   | 50 +++++++++++++++++++
+ 2 files changed, 53 insertions(+)
+ create mode 100755 testsuite/ssl_client/ssl_client-short-key-in-cert
+
+diff --git a/networking/tls.c b/networking/tls.c
+index ef6ba1b3c..0aa95f51c 100644
+--- a/networking/tls.c
++++ b/networking/tls.c
+@@ -1676,6 +1676,8 @@ static void find_key_in_der_cert(tls_state_t *tls, uint8_t *der, int len)
+ 			//42.134.72.206.61.3.1   is primeCurve
+ 			//42.134.72.206.61.3.1.7 is curve_secp256r1
+ 		};
++		if (end - der < (int)sizeof(OID_RSA_KEY_ALG))
++			goto unknown_key;
+ 		if (memcmp(der, OID_RSA_KEY_ALG, sizeof(OID_RSA_KEY_ALG)) == 0) {
+ 			dbg("RSA key");
+ 			tls->flags |= GOT_CERT_RSA_KEY_ALG;
+@@ -1684,6 +1686,7 @@ static void find_key_in_der_cert(tls_state_t *tls, uint8_t *der, int len)
+ 			dbg("ECDSA key");
+ 			//UNUSED: tls->flags |= GOT_CERT_ECDSA_KEY_ALG;
+ 		} else {
++ unknown_key:
+ 			tls_simple_error_msg_and_die("not RSA or ECDSA cert");
+ 		}
+ 	}
+diff --git a/testsuite/ssl_client/ssl_client-short-key-in-cert b/testsuite/ssl_client/ssl_client-short-key-in-cert
+new file mode 100755
+index 000000000..74227c84c
+--- /dev/null
++++ b/testsuite/ssl_client/ssl_client-short-key-in-cert
+@@ -0,0 +1,50 @@
++#!/bin/sh
++
++# A server's certificate with a key which has no content: ssl_client must
++# refuse it, and not read past the end of the certificate. Only a sanitizer
++# sees it (CONFIG_DEBUG_SANITIZE), and only if the message is just as long
++# as the input buffer: 2304 bytes, MAX_INBUF / 8 in networking/tls.c.
++# If that size changes, the lengths below must follow.
++
++# If run by "runtest ssl_client", the script is run in .tmpdir.APPLET/
++# The output (stdout+err) goes to .tmpdir.APPLET/TESTNAME.stdout.txt
++# Under "runtest ssl_client", "set -e" is active, let's set it unconditionally:
++set -e
++
++die() { printf '%s\n' "${0##*/}: $*" >&2; exit 1; }
++
++# If run as "sh [-x] testsuite/APPLET/THIS_TEST", use busybox from cwd:
++if test -x ./busybox; then
++	bb="$PWD/busybox"
++else
++	bb=`command -v busybox` || die "No busybox"
++	echo "Testing this busybox binary: $bb"
++fi
++"$bb" ssl_client --help >/dev/null || die "No ssl_client applet"
++
++# Prep
++testdir="${0##*/}.testdir"
++rm -rf "$testdir"
++mkdir -p "$testdir"
++cd "$testdir"
++
++{
++	# ServerHello: TLS_RSA_WITH_AES_128_CBC_SHA256
++	printf '\026\003\003\000\052\002\000\000\046\003\003%032d\000\000\074\000' 0
++	# Certificate: a record of 2304 bytes, with one certificate
++	printf '\026\003\003\010\373\013\000\010\367\000\010\364\000\010\361'
++	# SEQ (Certificate), SEQ (tbsCertificate), serialNumber, signatureAlgo
++	printf '\060\202\010\355\060\202\010\351\002\000\060\000'
++	# issuer (2267 bytes), validity, subject, subjectPublicKeyInfo
++	printf '\060\202\010\333%02267d\060\000\060\000\060\000' 0
++} >server.bin
++
++# Test
++"$bb" ssl_client -r 3 -s 4 3<server.bin 4>/dev/null 2>err.log </dev/null \
++	&& die "FAIL: no error"
++grep -q 'not RSA or ECDSA cert' err.log || {
++	cat err.log
++	die "FAIL: a different error"
++}
++
++echo "PASS: ${0##*/}"
+
+From d718297921c7d1bcb4a31f55f878cf5f6697f21b Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Thu, 31 Dec 2026 08:20:20 +0000
+Subject: [PATCH 3/4] tls: client: refuse a truncated P-256 key of the server
+
+process_server_key() checks for the 32 bytes of an x25519 key, but
+copies 64 bytes for P-256. So it accepted a ServerKeyExchange with as
+few as 31 bytes of a P-256 key, and took the rest from what follows the
+message in the input buffer. The copy always stays inside this buffer.
+
+The new test checks that such a message is refused ("malformed server
+key"). On master, the client goes on and fails at the next message:
+"got bad TLS record ... while expecting 'server hello done'".
+
+function                                             old     new   delta
+tls_handshake                                       1888    1894      +6
+------------------------------------------------------------------------------
+(add/remove: 0/0 grow/shrink: 1/0 up/down: 6/0)                 Total: 6 bytes
+
+Assisted-by: Claude Code (Claude Opus 5.6)
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ networking/tls.c                              |  2 +
+ .../ssl_client/ssl_client-short-P256-key      | 52 +++++++++++++++++++
+ 2 files changed, 54 insertions(+)
+ create mode 100755 testsuite/ssl_client/ssl_client-short-P256-key
+
+diff --git a/networking/tls.c b/networking/tls.c
+index 0aa95f51c..7dac4efaf 100644
+--- a/networking/tls.c
++++ b/networking/tls.c
+@@ -2087,6 +2087,8 @@ static void process_server_key(tls_state_t *tls, int len)
+ 		 */
+ 		if (*keybuf++ != 4)
+ 			tls_simple_error_msg_and_die("compressed EC points not supported");
++		if (len < (1+2+1+1 + 2*32))
++			goto malformed;
+ 		memcpy(tls->hsd->ecc_pub_key32, keybuf, 2 * 32);
+ 		break;
+ 	default:
+diff --git a/testsuite/ssl_client/ssl_client-short-P256-key b/testsuite/ssl_client/ssl_client-short-P256-key
+new file mode 100755
+index 000000000..0d8c8a715
+--- /dev/null
++++ b/testsuite/ssl_client/ssl_client-short-P256-key
+@@ -0,0 +1,52 @@
++#!/bin/sh
++
++# A ServerKeyExchange which ends in the middle of the server's P-256 key:
++# ssl_client must refuse it, and not take the rest from its input buffer.
++
++# If run by "runtest ssl_client", the script is run in .tmpdir.APPLET/
++# The output (stdout+err) goes to .tmpdir.APPLET/TESTNAME.stdout.txt
++# Under "runtest ssl_client", "set -e" is active, let's set it unconditionally:
++set -e
++
++die() { printf '%s\n' "${0##*/}: $*" >&2; exit 1; }
++
++# If run as "sh [-x] testsuite/APPLET/THIS_TEST", use busybox from cwd:
++if test -x ./busybox; then
++	bb="$PWD/busybox"
++else
++	bb=`command -v busybox` || die "No busybox"
++	echo "Testing this busybox binary: $bb"
++fi
++"$bb" ssl_client --help >/dev/null || die "No ssl_client applet"
++
++# Prep
++testdir="${0##*/}.testdir"
++rm -rf "$testdir"
++mkdir -p "$testdir"
++cd "$testdir"
++
++{
++	# ServerHello: TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
++	printf '\026\003\003\000\052\002\000\000\046\003\003%032d\000\300\053\000' 0
++	# Certificate: one certificate
++	printf '\026\003\003\000\060\013\000\000\054\000\000\051\000\000\046'
++	# SEQ (Certificate), SEQ (tbsCertificate), serialNumber
++	printf '\060\044\060\042\002\001\001'
++	# signatureAlgo, issuer, validity, subject
++	printf '\060\000\060\000\060\000\060\000'
++	# subjectPublicKeyInfo: ecPublicKey, prime256v1
++	printf '\060\025\060\023\006\007\052\206\110\316\075\002\001'
++	printf '\006\010\052\206\110\316\075\003\001\007'
++	# ServerKeyExchange: secp256r1, 32 of the 65 bytes of the key
++	printf '\026\003\003\000\050\014\000\000\044\003\000\027\101\004%031d' 0
++} >server.bin
++
++# Test
++"$bb" ssl_client -r 3 -s 4 3<server.bin 4>/dev/null 2>err.log </dev/null \
++	&& die "FAIL: no error"
++grep -q 'malformed server key' err.log || {
++	cat err.log
++	die "FAIL: a different error"
++}
++
++echo "PASS: ${0##*/}"
+
+From 469267a5e2637b15a5879c03c016c3f0159936a2 Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Thu, 31 Dec 2026 08:20:20 +0000
+Subject: [PATCH 4/4] tls: client: refuse a ServerHello which is longer than
+ its record
+
+get_server_hello() checks the length in the message, but not whether the
+record is that long. If the record ended before the cipher suite, the
+client took the cipher suite from what follows the record in the input
+buffer. The read always stays inside this buffer.
+
+The new test checks that such a ServerHello is refused. On master, the
+client takes the cipher suite from the next record, and fails later:
+"got bad TLS record ... while expecting certificate".
+
+function                                             old     new   delta
+tls_handshake                                       1894    1901      +7
+------------------------------------------------------------------------------
+(add/remove: 0/0 grow/shrink: 1/0 up/down: 7/0)                 Total: 7 bytes
+
+Assisted-by: Claude Code (Claude Opus 5.6)
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ networking/tls.c                              |  3 +-
+ .../ssl_client/ssl_client-short-ServerHello   | 43 +++++++++++++++++++
+ 2 files changed, 45 insertions(+), 1 deletion(-)
+ create mode 100755 testsuite/ssl_client/ssl_client-short-ServerHello
+
+diff --git a/networking/tls.c b/networking/tls.c
+index 7dac4efaf..abf4d8dfc 100644
+--- a/networking/tls.c
++++ b/networking/tls.c
+@@ -1927,7 +1927,8 @@ static void get_server_hello(tls_state_t *tls)
+ 	if (hp->type != HANDSHAKE_SERVER_HELLO
+ 	 || hp->len24_hi  != 0
+ 	 || hp->len24_mid != 0
+-	 /* hp->len24_lo checked later */
++	 || hp->len24_lo > len - 4
++	 /* the minimum of hp->len24_lo checked later */
+ 	 || hp->proto_maj != TLS_MAJ
+ 	 || hp->proto_min != TLS_MIN
+ 	) {
+diff --git a/testsuite/ssl_client/ssl_client-short-ServerHello b/testsuite/ssl_client/ssl_client-short-ServerHello
+new file mode 100755
+index 000000000..c6e4f99d4
+--- /dev/null
++++ b/testsuite/ssl_client/ssl_client-short-ServerHello
+@@ -0,0 +1,43 @@
++#!/bin/sh
++
++# A ServerHello which ends in the middle of its session id: ssl_client must
++# refuse it, and not take the cipher suite from what follows in its buffer.
++
++# If run by "runtest ssl_client", the script is run in .tmpdir.APPLET/
++# The output (stdout+err) goes to .tmpdir.APPLET/TESTNAME.stdout.txt
++# Under "runtest ssl_client", "set -e" is active, let's set it unconditionally:
++set -e
++
++die() { printf '%s\n' "${0##*/}: $*" >&2; exit 1; }
++
++# If run as "sh [-x] testsuite/APPLET/THIS_TEST", use busybox from cwd:
++if test -x ./busybox; then
++	bb="$PWD/busybox"
++else
++	bb=`command -v busybox` || die "No busybox"
++	echo "Testing this busybox binary: $bb"
++fi
++"$bb" ssl_client --help >/dev/null || die "No ssl_client applet"
++
++# Prep
++testdir="${0##*/}.testdir"
++rm -rf "$testdir"
++mkdir -p "$testdir"
++cd "$testdir"
++
++{
++	# ServerHello: 3 of the 32 bytes of a session id
++	printf '\026\003\003\000\052\002\000\000\106\003\003%032d\040%03d' 0 0
++	# In place of the cipher suite: TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
++	printf '\026\003\003\000\033%024d\300\053\000' 0
++} >server.bin
++
++# Test
++"$bb" ssl_client -r 3 -s 4 3<server.bin 4>/dev/null 2>err.log </dev/null \
++	&& die "FAIL: no error"
++grep -q "expecting 'server hello'" err.log || {
++	cat err.log
++	die "FAIL: a different error"
++}
++
++echo "PASS: ${0##*/}"

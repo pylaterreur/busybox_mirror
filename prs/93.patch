@@ -1,0 +1,94 @@
+From ff03748bc5728d10acca646b484fceca6f7aac52 Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Wed, 30 Dec 2026 12:31:51 +0000
+Subject: [PATCH] tls: set TCP_NODELAY during the blocking handshakes
+
+tls_handshake() (wget, ssl_client) and tls_handshake_as_server()
+(ssl_server) write each handshake record with its own write(). With
+Nagle's algorithm, a small segment is not sent while an earlier small
+one is unacknowledged, so the rest of a flight waits for the peer's ACK
+of its first record, and the peer delays that ACK (by 40 ms on Linux)
+when it has nothing to send until it has the whole flight:
+
+- client: ChangeCipherSpec and Finished wait for the server's ACK of
+  ClientKeyExchange, 40 ms + 1 RTT;
+- ssl_server: Certificate, ServerKeyExchange and ServerHelloDone wait
+  for the ACK of ServerHello, 1 RTT, and Finished for the ACK of
+  ChangeCipherSpec, 40 ms + 1 RTT.
+
+Set TCP_NODELAY when the handshake starts and clear it when it is done,
+so that application data is sent as before. Keeping it set, as uhttpd
+does, made 4 of 40 downloads of 1 MB from ssl_server three times slower
+at 50 and 100 ms RTT: curl's receive buffer stayed at its initial
+128 KB. On fds which are not TCP sockets, setsockopt() fails and
+changes nothing.
+
+Time from the client's SYN to the server's Finished, median of 15
+handshakes, between Linux 7.0 network namespaces with a netem delay
+(RTT 0: veth):
+
+RTT                                   0 ms      10 ms      50 ms     100 ms
+wget -> openssl s_server           43 -> 2   84 -> 33 244 -> 153 444 -> 304
+ssl_client -> openssl s_server     43 -> 2   83 -> 33 243 -> 153 444 -> 303
+curl -> ssl_server                62 -> 19  107 -> 52 300 -> 173 549 -> 321
+Chrome 159 -> ssl_server          63 -> 22  106 -> 48 299 -> 168 549 -> 319
+
+function                                             old     new   delta
+tls_handshake                                       1872    1910     +38
+tls_handshake_as_server                              157     184     +27
+------------------------------------------------------------------------------
+(add/remove: 0/0 grow/shrink: 2/0 up/down: 65/0)               Total: 65 bytes
+
+Assisted-by: Claude Code (Claude Opus 5.5)
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ networking/tls.c | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/networking/tls.c b/networking/tls.c
+index a24c87cb8..f5cc6d833 100644
+--- a/networking/tls.c
++++ b/networking/tls.c
+@@ -21,6 +21,7 @@
+ //kbuild:lib-$(CONFIG_TLS) += tls_sp_c32.o
+ 
+ #include "tls.h"
++#include <netinet/tcp.h>
+ 
+ // Usually enabled. You can disable some of them to force only
+ // specific ciphers to be advertized to server.
+@@ -2439,6 +2440,8 @@ void FAST_FUNC tls_handshake(tls_state_t *tls, const char *sni)
+ 	if (setjmp(tls->err.jmp))
+ 		xfunc_die();
+ #endif
++	// Handshake records are separate writes: no Nagle until it is done
++	setsockopt_1(tls->ofd, IPPROTO_TCP, TCP_NODELAY);
+ 	send_client_hello_and_alloc_hsd(tls, sni);
+ 	get_server_hello(tls);
+ 
+@@ -2522,6 +2525,7 @@ void FAST_FUNC tls_handshake(tls_state_t *tls, const char *sni)
+ //		memset(tls->hsd, 0, tls->hsd->hsd_size);
+ 	free(tls->hsd);
+ 	tls->hsd = NULL;
++	setsockopt_int(tls->ofd, IPPROTO_TCP, TCP_NODELAY, 0);
+ }
+ 
+ // To run a test server using openssl:
+@@ -3592,12 +3596,16 @@ void FAST_FUNC tls_handshake_as_server(tls_state_t *tls,
+ 		if (!tls->server_ctx)
+ 			xfunc_die();
+ 	}
++	// Handshake records are separate writes: no Nagle until it is done
++	setsockopt_1(tls->ofd, IPPROTO_TCP, TCP_NODELAY);
+ 
+ 	for (;;) {
+ 		struct pollfd pfd[1];
+ 		int r = tls_handshake_server_step(tls);
+-		if (r == TLS_OK)
++		if (r == TLS_OK) {
++			setsockopt_int(tls->ofd, IPPROTO_TCP, TCP_NODELAY, 0);
+ 			return;
++		}
+ 		// Blocking fds: WANT_READ/WRITE can't happen:
+ 		// reads block in tls_fill_inbuf(),
+ 		// writes block in twrite(),

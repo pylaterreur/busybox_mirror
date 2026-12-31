@@ -1,0 +1,461 @@
+From 7d0f629927fd61d2e28c69e1ffb0604149ecada9 Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Sun, 27 Dec 2026 16:24:37 +0000
+Subject: [PATCH 1/3] tls: check the RSA CRT result before using it
+
+psRsaCrypt() computes the RSA private key operations of ssl_server,
+the ServerKeyExchange signature and the decryption of the premaster
+secret, with the CRT, and uses the result without checking it. If one
+of the two halves of the computation goes wrong, for example because
+of a hardware fault, the result can reveal the private key. MatrixSSL
+started to verify the signatures it makes in 3.8.3 (CVE-2016-6882),
+after the 3.7.2b code this file comes from, and OpenSSL and BoringSSL
+check the results of their RSA private key operations too.
+
+After the CRT, compute tmp^e mod N and fail unless it is the input, so
+that a wrong result is neither sent nor used. With e = 65537 this adds
+3.5% to the instructions of a 2048-bit signature.
+
+The new testsuite/ssl_server.tests runs ssl_client -e ssl_server with
+a test key, and with the same key with its CRT coefficient off by one,
+where ssl_server must now fail instead of completing the handshake.
+
+function                                             old     new   delta
+psRsaCrypt                                           722     773     +51
+.rodata                                           105108  105148     +40
+------------------------------------------------------------------------------
+(add/remove: 0/0 grow/shrink: 2/0 up/down: 91/0)               Total: 91 bytes
+
+Assisted-by: Claude Code (Claude Opus 5.5)
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ networking/tls_rsa.c       | 11 +++++++
+ testsuite/ssl_server.tests | 59 ++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 70 insertions(+)
+ create mode 100755 testsuite/ssl_server.tests
+
+diff --git a/networking/tls_rsa.c b/networking/tls_rsa.c
+index 4dcbd3a4d..cfaaa13a2 100644
+--- a/networking/tls_rsa.c
++++ b/networking/tls_rsa.c
+@@ -127,6 +127,17 @@ int32 psRsaCrypt(psPool_t *pool, const unsigned char *in, uint32 inlen,
+ 				psTraceCrypto("decrypt error: pstm_add tmp \n");
+ 				goto error;
+ 			}
++			/* bbox: check that tmp^e mod N gives the input back.
++			 * If one of the two halves above went wrong (e.g. due to
++			 * a hardware fault), the result can reveal the private key.
++			 */
++			if (pstm_exptmod(pool, &tmp, &key->e, &key->N, &tmpa) != PS_SUCCESS
++			 || pstm_read_unsigned_bin(&tmpb, (unsigned char *)in, inlen) != PS_SUCCESS
++			 || pstm_cmp(&tmpa, &tmpb) != PSTM_EQ
++			) {
++				psTraceCrypto("decrypt error: CRT result check failed\n");
++				goto error;
++			}
+ 		} else {
+ 			if (pstm_exptmod(pool, &tmp, &key->d, &key->N, &tmp) !=
+ 					PS_SUCCESS) {
+diff --git a/testsuite/ssl_server.tests b/testsuite/ssl_server.tests
+new file mode 100755
+index 000000000..0c146174a
+--- /dev/null
++++ b/testsuite/ssl_server.tests
+@@ -0,0 +1,59 @@
++#!/bin/sh
++# Licensed under GPLv2, see file LICENSE in this source tree.
++
++. ./testing.sh
++
++# testing "test name" "command" "expected result" "file input" "stdin"
++
++# A 1024-bit RSA key and a self-signed certificate for it.
++# bad_key is the same key with its CRT coefficient (qInv) increased by one,
++# so that RSA private key operations which use the CRT give wrong results.
++key_start='-----BEGIN RSA PRIVATE KEY-----
++MIICXQIBAAKBgQC3FlBX6rUlcGfrvrVshJzyQTkvG8XV3QoniQndY9jQGgThJFtj
++mCFxVPi+wBI7nY9lFeH953owW79sSgeCDaWg1rkiMR0CCGqr2d16TLHL7yPiIlyf
++Zxc2prmFR3HF4w15kIgwVuI/HrQCvvdnqq5rkohL+n0tSHv8uedIFfS2OwIDAQAB
++AoGBAIgM8M8j/lA/4zlvkel98hKjHRdAkBaIFs+iKc52L9sUOqQDHFY56kAJYH5+
++xA3A25nGVRUUOdxNkUWrDUE7WuOUYKuZZreSYCN2ny0UR0EvlEizz978BS6ZXQJE
++0XYz8rbLnc4Ze9wdQDRtEpravdKULA2vZm4nLVzzy6RkrvWhAkEA29fQwGXuyqo0
++9+5XWuDG7N0XLajnmWLHQrulrX0hsYoLwrJcmIvSUM3TKTpQA8d1GYEQ3IITk9+1
++kqRIE6h4jwJBANUy8aG8ueoBBxcTY1orkuc1G50fca4Zz+PF4Zw/u5wXx2L0E1T7
++yqP9xN4jfiZnjhtXKibE+DOX3JWAZaEYRZUCQQCxZhFZb+elOnvLpVRwTPm4oR/X
++BHj+2SqZuvoSaOsLbK3YyjzWC94GvlAq8JcotYbUscV9aqmJpffLAS34TvYZAkBs
++4Nhvrc8QRzgUu80IVqpuMzwH8PAAZqQ5gWwnfJDWNXqY+WcKBpDFUSsB+wRInqf/
++JHOdWwgaaRq4qtq7+4ZFAkBa30IybZCP6lIhffzDbakr6BwPV1661Q8ox4HdN7Q0'
++key="$key_start
++sDkM++2VEX3XLtQ9zy/Hw8CDYAGg7LrtMussvHbsTy7h
++-----END RSA PRIVATE KEY-----
++"
++bad_key="$key_start
++sDkM++2VEX3XLtQ9zy/Hw8CDYAGg7LrtMussvHbsTy7i
++-----END RSA PRIVATE KEY-----
++"
++cert='-----BEGIN CERTIFICATE-----
++MIIB0DCCATmgAwIBAgIUPbJF5l2EnmmuUrBy/Zj1z+TyKrIwDQYJKoZIhvcNAQEL
++BQAwEjEQMA4GA1UEAwwHYnVzeWJveDAgFw0yNjEyMjcxNjE5NTRaGA8yMTI2MTIw
++MzE2MTk1NFowEjEQMA4GA1UEAwwHYnVzeWJveDCBnzANBgkqhkiG9w0BAQEFAAOB
++jQAwgYkCgYEAtxZQV+q1JXBn6761bISc8kE5LxvF1d0KJ4kJ3WPY0BoE4SRbY5gh
++cVT4vsASO52PZRXh/ed6MFu/bEoHgg2loNa5IjEdAghqq9ndekyxy+8j4iJcn2cX
++Nqa5hUdxxeMNeZCIMFbiPx60Ar73Z6qua5KIS/p9LUh7/LnnSBX0tjsCAwEAAaMh
++MB8wHQYDVR0OBBYEFK1piVPvC5b5K4gVauEZMZjAAKfbMA0GCSqGSIb3DQEBCwUA
++A4GBAEfoguc7Pp4cnywpHrYMy6zwBMgy4Az66RCg+sXAKBeNlguWMQI32S6tzfvk
++CZVI5EGsQDer/t85sLW6tfH8iToQVsL570281k5ElFduAoKPN9QsVD3dJomW1lfL
++QzpiY3o475FrgRtmM74Lf/Yzc5BU/TIFJL50AcC/EtYryydI
++-----END CERTIFICATE-----
++'
++
++optional SSL_CLIENT
++testing "ssl_server" \
++	"ssl_client -e ssl_server -f input echo Hello; echo \$?" \
++	"Hello\n0\n" \
++	"$key$cert" ""
++
++# ssl_server must not send (or use) a wrong RSA result
++testing "ssl_server with a bad RSA CRT coefficient" \
++	"ssl_client -e ssl_server -f input echo Hello 2>/dev/null; echo \$?" \
++	"1\n" \
++	"$bad_key$cert" ""
++SKIP=
++
++exit $FAILCOUNT
+
+From 82d8aaebe64f03d3de557fd45c83bd0d4b879e6b Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Sun, 27 Dec 2026 19:52:15 +0000
+Subject: [PATCH 2/3] tls: blind the RSA private key operations
+
+psRsaCrypt() does the RSA private key operations of ssl_server without
+blinding, and pstm_exptmod() is not constant-time, so how long they
+take depends on their input in ways which depend on p and q. With the
+RSA key exchange the client chooses that input: with a 2048-bit key,
+1024-bit inputs just below the smaller prime took 93000 instructions
+more than inputs just above the larger one (valgrind, 8 of each, every
+one of the first more than every one of the second). Chosen-ciphertext
+timing attacks on RSA with the CRT use such differences, and OpenSSL,
+BoringSSL and mbed TLS blind these operations.
+
+Compute on tmp * r^e mod N for a random r < N, and multiply the result
+by 1/r mod N. The inverse is a binary extended Euclid as the #if 0'ed
+pstm_invmod(), but smaller: pstm_invmod_odd(), with a unit test. With
+blinding, the difference above is within the noise (+0.7 standard
+errors).
+
+This adds 13.5% to the instructions of a 2048-bit private key operation
+(24.6% for 1024 bits, 7.2% for 4096 bits), and 5.8% to a whole ECDHE_RSA
+handshake of ssl_server with a 2048-bit key.
+
+function                                             old     new   delta
+psRsaCrypt                                           773    1485    +712
+pstm_div_2                                             -     148    +148
+.rodata                                           105148  105200     +52
+------------------------------------------------------------------------------
+(add/remove: 1/0 grow/shrink: 2/0 up/down: 912/0)             Total: 912 bytes
+
+Assisted-by: Claude Code (Claude Opus 5.5)
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ networking/tls_pstm.c |   4 +-
+ networking/tls_rsa.c  | 135 +++++++++++++++++++++++++++++++++++++++++-
+ 2 files changed, 134 insertions(+), 5 deletions(-)
+
+diff --git a/networking/tls_pstm.c b/networking/tls_pstm.c
+index 99929031d..b07eda7ed 100644
+--- a/networking/tls_pstm.c
++++ b/networking/tls_pstm.c
+@@ -1151,8 +1151,7 @@ static int32 pstm_div_2d(psPool_t *pool, pstm_int *a, int b, pstm_int *c,
+ /*
+ 	b = a/2
+ */
+-#if 0 //UNUSED
+-int32 pstm_div_2(pstm_int * a, pstm_int * b)
++int32 FAST_FUNC pstm_div_2(pstm_int * a, pstm_int * b)
+ {
+ 	int	x, oldused; //bbox: was int16
+ 
+@@ -1195,7 +1194,6 @@ int32 pstm_div_2(pstm_int * a, pstm_int * b)
+ 	pstm_clamp (b);
+ 	return PSTM_OKAY;
+ }
+-#endif
+ 
+ /******************************************************************************/
+ /*
+diff --git a/networking/tls_rsa.c b/networking/tls_rsa.c
+index cfaaa13a2..f92675f61 100644
+--- a/networking/tls_rsa.c
++++ b/networking/tls_rsa.c
+@@ -56,6 +56,114 @@ int32 pkcs1Pad(unsigned char *in, uint32 inlen, unsigned char *out,
+ 	return outlen;
+ }
+ 
++/* bbox: c = 1/a mod b, for 0 < a < b and odd b. Binary extended Euclid,
++ * as pstm_invmod() (HAC 14.61, with note 14.64 for odd b). The pstm
++ * functions it uses do not fail in busybox: xzalloc and xrealloc die.
++ */
++static int32 pstm_invmod_odd(pstm_int *a, pstm_int *b, pstm_int *c)
++{
++	pstm_int uv[2], BD[2]; /* B*a = u, D*a = v (mod b) */
++	int32 err;
++	int i;
++
++	if (pstm_iszero(a))
++		return PS_LIMIT_FAIL;
++	for (i = 0; i < 2; i++) {
++		pstm_init_size(NULL, &uv[i], b->used);
++		pstm_init_size(NULL, &BD[i], b->used + 1);
++	}
++	/* u = b, v = a, B = 0, D = 1 */
++	pstm_copy(b, &uv[0]);
++	pstm_copy(a, &uv[1]);
++	BD[1].dp[0] = 1;
++	BD[1].used = 1;
++	while (!pstm_iszero(&uv[0])) {
++		for (i = 0; i < 2; i++) {
++			while (pstm_iseven(&uv[i])) {
++				pstm_div_2(&uv[i], &uv[i]);
++				if (pstm_isodd(&BD[i]))
++					pstm_sub(&BD[i], b, &BD[i]);
++				pstm_div_2(&BD[i], &BD[i]);
++			}
++		}
++		/* subtract the smaller of u and v from the other */
++		i = (pstm_cmp(&uv[0], &uv[1]) == PSTM_LT);
++		pstm_sub(&uv[i], &uv[i ^ 1], &uv[i]);
++		pstm_sub(&BD[i], &BD[i ^ 1], &BD[i]);
++	}
++	/* now v = gcd(a, b): there is an inverse if it is 1 */
++	err = PS_FAILURE;
++	if (uv[1].used == 1 && uv[1].dp[0] == 1) {
++		while (BD[1].sign == PSTM_NEG)
++			pstm_add(&BD[1], b, &BD[1]);
++		while (pstm_cmp_mag(&BD[1], b) != PSTM_LT)
++			pstm_sub(&BD[1], b, &BD[1]);
++		pstm_copy(&BD[1], c);
++		err = PSTM_OKAY;
++	}
++	for (i = 0; i < 2; i++) {
++		pstm_clear(&uv[i]);
++		pstm_clear(&BD[i]);
++	}
++	return err;
++}
++
++#if ENABLE_UNIT_TEST
++static void pstm_from_bin(pstm_int *a, const uint8_t *bin, unsigned len)
++{
++	pstm_init_for_read_unsigned_bin(NULL, a, len);
++	pstm_read_unsigned_bin(a, (uint8_t *)bin, len);
++}
++
++BBUNIT_DEFINE_TEST(pstm_invmod_odd)
++{
++	/* m = 2^127 - 1, a prime, and 3 * m */
++	static const uint8_t m[16] = {
++		0x7f,0xff,0xff,0xff, 0xff,0xff,0xff,0xff, 0xff,0xff,0xff,0xff, 0xff,0xff,0xff,0xff
++	};
++	static const uint8_t m3[17] = {
++		0x01,0x7f,0xff,0xff,0xff, 0xff,0xff,0xff,0xff, 0xff,0xff,0xff,0xff, 0xff,0xff,0xff,0xfd
++	};
++	static const uint8_t as[][16] = {
++		{ [15] = 2 },
++		{ [15] = 3 },
++		{ 0x01,0x23,0x45,0x67, 0x89,0xab,0xcd,0xef, 0x01,0x23,0x45,0x67, 0x89,0xab,0xcd,0xef },
++		{ 0x7f,0xff,0xff,0xff, 0xff,0xff,0xff,0xff, 0xff,0xff,0xff,0xff, 0xff,0xff,0xff,0xfe },
++	};
++	pstm_int mod, a, c, t;
++	unsigned i;
++
++	pstm_from_bin(&mod, m, sizeof(m));
++	for (i = 0; i < ARRAY_SIZE(as); i++) {
++		/* a * (1/a) = 1 (mod m) */
++		pstm_from_bin(&a, as[i], sizeof(as[i]));
++		pstm_init_size(NULL, &c, mod.used);
++		pstm_init_size(NULL, &t, mod.used);
++		BBUNIT_ASSERT_EQ(PSTM_OKAY, pstm_invmod_odd(&a, &mod, &c));
++		BBUNIT_ASSERT_EQ(PSTM_LT, pstm_cmp(&c, &mod));
++		BBUNIT_ASSERT_EQ(PSTM_OKAY, pstm_mulmod(NULL, &a, &c, &mod, &t));
++		BBUNIT_ASSERT_EQ(1, t.used);
++		BBUNIT_ASSERT_EQ(1, t.dp[0]);
++		pstm_clear(&a);
++		pstm_clear(&c);
++		pstm_clear(&t);
++	}
++	/* no inverse of 3 mod 3 * m, nor of 0 */
++	pstm_clear(&mod);
++	pstm_from_bin(&mod, m3, sizeof(m3));
++	pstm_from_bin(&a, as[1], sizeof(as[1]));
++	pstm_init_size(NULL, &c, mod.used);
++	BBUNIT_ASSERT_NOTEQ(PSTM_OKAY, pstm_invmod_odd(&a, &mod, &c));
++	a.used = 0;
++	BBUNIT_ASSERT_NOTEQ(PSTM_OKAY, pstm_invmod_odd(&a, &mod, &c));
++	pstm_clear(&mod);
++	pstm_clear(&a);
++	pstm_clear(&c);
++
++	BBUNIT_ENDTEST;
++}
++#endif
++
+ #define psRsaCrypt(pool, in, inlen, out, outlen, key, type, data) \
+         psRsaCrypt(      in, inlen, out, outlen, key, type)
+ static //bbox
+@@ -63,7 +171,7 @@ int32 psRsaCrypt(psPool_t *pool, const unsigned char *in, uint32 inlen,
+ 			unsigned char *out, uint32 *outlen, psRsaKey_t *key, int32 type,
+ 			void *data)
+ {
+-	pstm_int		tmp, tmpa, tmpb;
++	pstm_int		tmp, tmpa, tmpb, rinv;
+ 	int32			res;
+ 	uint32			x;
+ 
+@@ -73,7 +181,7 @@ int32 psRsaCrypt(psPool_t *pool, const unsigned char *in, uint32 inlen,
+ //		return PS_ARG_FAIL;
+ //	}
+ 
+-	tmp.dp = tmpa.dp = tmpb.dp = NULL;
++	tmp.dp = tmpa.dp = tmpb.dp = rinv.dp = NULL;
+ 
+ 	/* Init and copy into tmp */
+ 	if (pstm_init_for_read_unsigned_bin(pool, &tmp, inlen + sizeof(pstm_digit))
+@@ -100,6 +208,24 @@ int32 psRsaCrypt(psPool_t *pool, const unsigned char *in, uint32 inlen,
+ 				res = PS_FAILURE;
+ 				goto done;
+ 			}
++			/* bbox: blinding. How long the computation takes
++			 * depends on its input: do it on tmp * r^e mod N
++			 * for a random r < N, and multiply the result by 1/r.
++			 */
++			if (pstm_init_size(pool, &rinv, key->N.used) != PS_SUCCESS) {
++				res = PS_FAILURE;
++				goto done;
++			}
++			tls_get_random(rinv.dp, (key->N.used - 1) * sizeof(pstm_digit));
++			rinv.used = key->N.used - 1;
++			pstm_clamp(&rinv);
++			if (pstm_exptmod(pool, &rinv, &key->e, &key->N, &tmpb) != PS_SUCCESS
++			 || pstm_mulmod(pool, &tmp, &tmpb, &key->N, &tmp) != PS_SUCCESS
++			 || pstm_invmod_odd(&rinv, &key->N, &rinv) != PS_SUCCESS
++			) {
++				psTraceCrypto("decrypt error: blinding\n");
++				goto error;
++			}
+ 			if (pstm_exptmod(pool, &tmp, &key->dP, &key->p, &tmpa) !=
+ 					PS_SUCCESS) {
+ 				psTraceCrypto("decrypt error: pstm_exptmod dP, p\n");
+@@ -127,6 +253,10 @@ int32 psRsaCrypt(psPool_t *pool, const unsigned char *in, uint32 inlen,
+ 				psTraceCrypto("decrypt error: pstm_add tmp \n");
+ 				goto error;
+ 			}
++			if (pstm_mulmod(pool, &tmp, &rinv, &key->N, &tmp) != PS_SUCCESS) {
++				psTraceCrypto("decrypt error: unblinding\n");
++				goto error;
++			}
+ 			/* bbox: check that tmp^e mod N gives the input back.
+ 			 * If one of the two halves above went wrong (e.g. due to
+ 			 * a hardware fault), the result can reveal the private key.
+@@ -187,6 +317,7 @@ int32 psRsaCrypt(psPool_t *pool, const unsigned char *in, uint32 inlen,
+ 		//pstm_clear_multi(&tmpa, &tmpb, NULL, NULL, NULL, NULL, NULL, NULL);
+ 		pstm_clear(&tmpa);
+ 		pstm_clear(&tmpb);
++		pstm_clear(&rinv);
+ 	}
+ 	pstm_clear(&tmp);
+ 	return res;
+
+From a256641c58158da4b253eb79332d99b66368e90d Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Wed, 30 Dec 2026 11:39:53 +0000
+Subject: [PATCH 3/3] tls: check the RSA CRT result while it is still blinded
+
+The check that tmp^e mod N gives the input back, after the CRT, ran on
+the unblinded result, the decrypted value itself. pstm_exptmod() takes
+less time for a smaller base, so the time of the check told whether the
+decrypted value was small: with a 2048-bit key, tlsfuzzer's Marvin
+script measured some 12 us less for its "PKCS#1 type 0 padding"
+plaintext, which is almost all zeros. Check the blinded result against
+the blinded input instead, before multiplying by 1/r: these do not
+depend on the decrypted value. This also no longer reads the input
+again.
+
+function                                             old     new   delta
+psRsaCrypt                                          1485    1563     +78
+------------------------------------------------------------------------------
+(add/remove: 0/0 grow/shrink: 1/0 up/down: 78/0)               Total: 78 bytes
+
+Assisted-by: Claude Code (Claude Opus 5.5)
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ networking/tls_rsa.c | 20 ++++++++++++--------
+ 1 file changed, 12 insertions(+), 8 deletions(-)
+
+diff --git a/networking/tls_rsa.c b/networking/tls_rsa.c
+index f92675f61..8fb0233f7 100644
+--- a/networking/tls_rsa.c
++++ b/networking/tls_rsa.c
+@@ -171,7 +171,7 @@ int32 psRsaCrypt(psPool_t *pool, const unsigned char *in, uint32 inlen,
+ 			unsigned char *out, uint32 *outlen, psRsaKey_t *key, int32 type,
+ 			void *data)
+ {
+-	pstm_int		tmp, tmpa, tmpb, rinv;
++	pstm_int		tmp, tmpa, tmpb, rinv, blinded;
+ 	int32			res;
+ 	uint32			x;
+ 
+@@ -181,7 +181,7 @@ int32 psRsaCrypt(psPool_t *pool, const unsigned char *in, uint32 inlen,
+ //		return PS_ARG_FAIL;
+ //	}
+ 
+-	tmp.dp = tmpa.dp = tmpb.dp = rinv.dp = NULL;
++	tmp.dp = tmpa.dp = tmpb.dp = rinv.dp = blinded.dp = NULL;
+ 
+ 	/* Init and copy into tmp */
+ 	if (pstm_init_for_read_unsigned_bin(pool, &tmp, inlen + sizeof(pstm_digit))
+@@ -222,6 +222,8 @@ int32 psRsaCrypt(psPool_t *pool, const unsigned char *in, uint32 inlen,
+ 			if (pstm_exptmod(pool, &rinv, &key->e, &key->N, &tmpb) != PS_SUCCESS
+ 			 || pstm_mulmod(pool, &tmp, &tmpb, &key->N, &tmp) != PS_SUCCESS
+ 			 || pstm_invmod_odd(&rinv, &key->N, &rinv) != PS_SUCCESS
++			 || pstm_init_size(pool, &blinded, key->N.used) != PS_SUCCESS
++			 || pstm_copy(&tmp, &blinded) != PS_SUCCESS
+ 			) {
+ 				psTraceCrypto("decrypt error: blinding\n");
+ 				goto error;
+@@ -253,21 +255,22 @@ int32 psRsaCrypt(psPool_t *pool, const unsigned char *in, uint32 inlen,
+ 				psTraceCrypto("decrypt error: pstm_add tmp \n");
+ 				goto error;
+ 			}
+-			if (pstm_mulmod(pool, &tmp, &rinv, &key->N, &tmp) != PS_SUCCESS) {
+-				psTraceCrypto("decrypt error: unblinding\n");
+-				goto error;
+-			}
+ 			/* bbox: check that tmp^e mod N gives the input back.
+ 			 * If one of the two halves above went wrong (e.g. due to
+ 			 * a hardware fault), the result can reveal the private key.
++			 * Checked while still blinded, so that its time does not
++			 * depend on the result either.
+ 			 */
+ 			if (pstm_exptmod(pool, &tmp, &key->e, &key->N, &tmpa) != PS_SUCCESS
+-			 || pstm_read_unsigned_bin(&tmpb, (unsigned char *)in, inlen) != PS_SUCCESS
+-			 || pstm_cmp(&tmpa, &tmpb) != PSTM_EQ
++			 || pstm_cmp(&tmpa, &blinded) != PSTM_EQ
+ 			) {
+ 				psTraceCrypto("decrypt error: CRT result check failed\n");
+ 				goto error;
+ 			}
++			if (pstm_mulmod(pool, &tmp, &rinv, &key->N, &tmp) != PS_SUCCESS) {
++				psTraceCrypto("decrypt error: unblinding\n");
++				goto error;
++			}
+ 		} else {
+ 			if (pstm_exptmod(pool, &tmp, &key->d, &key->N, &tmp) !=
+ 					PS_SUCCESS) {
+@@ -318,6 +321,7 @@ int32 psRsaCrypt(psPool_t *pool, const unsigned char *in, uint32 inlen,
+ 		pstm_clear(&tmpa);
+ 		pstm_clear(&tmpb);
+ 		pstm_clear(&rinv);
++		pstm_clear(&blinded);
+ 	}
+ 	pstm_clear(&tmp);
+ 	return res;

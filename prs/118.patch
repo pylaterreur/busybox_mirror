@@ -1,0 +1,178 @@
+From b0f4135720a54d96124374f35be5d67c5b63c5da Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Thu, 31 Dec 2026 07:31:41 +0000
+Subject: [PATCH 1/3] testsuite: uhttpd: test our TLS code with wget, not the
+ openssl program
+
+With CONFIG_FEATURE_WGET_OPENSSL, wget runs the openssl program if it
+finds it. It can't connect to local:SOCKET, so uhttpd-tls-negative,
+uhttpd-tls-trivial-wget and uhttpd-tls-wget-post failed. Run wget with
+a PATH which has only the applets: then it uses our TLS code. On NOMMU,
+it needs ssl_client there.
+
+uhttpd-tls-wget-post also needed strace. It is there for debugging:
+comment it out, as in uhttpd-tls-trivial-wget.
+
+Assisted-by: Claude Code (Claude Opus 5.6)
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ testsuite/uhttpd/uhttpd-tls-negative     | 4 ++++
+ testsuite/uhttpd/uhttpd-tls-trivial-wget | 4 ++++
+ testsuite/uhttpd/uhttpd-tls-wget-post    | 8 ++++++--
+ 3 files changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/testsuite/uhttpd/uhttpd-tls-negative b/testsuite/uhttpd/uhttpd-tls-negative
+index 9cb8cf940..06a6de9ab 100755
+--- a/testsuite/uhttpd/uhttpd-tls-negative
++++ b/testsuite/uhttpd/uhttpd-tls-negative
+@@ -74,7 +74,11 @@ ln -s -- "$bb" bin/busybox
+ ln -s -- "$bb" bin/uhttpd
+ ln -s -- "$bb" bin/nc
+ ln -s -- "$bb" bin/wget
++ln -s -- "$bb" bin/ssl_client # wget runs it on NOMMU
+ export PATH="$PWD/bin:$PATH"
++# If wget finds the openssl program, it uses that instead of our TLS code,
++# and openssl can't connect to local:SOCKET
++wget() { PATH="$PWD/bin" "$PWD/bin/wget" "$@"; }
+ 
+ mkdir http
+ 
+diff --git a/testsuite/uhttpd/uhttpd-tls-trivial-wget b/testsuite/uhttpd/uhttpd-tls-trivial-wget
+index 80b6ce8ac..c617b96ef 100755
+--- a/testsuite/uhttpd/uhttpd-tls-trivial-wget
++++ b/testsuite/uhttpd/uhttpd-tls-trivial-wget
+@@ -82,7 +82,11 @@ cd "$testdir"
+ ln -s -- "$bb" bin/busybox
+ ln -s -- "$bb" bin/uhttpd
+ ln -s -- "$bb" bin/wget
++ln -s -- "$bb" bin/ssl_client # wget runs it on NOMMU
+ export PATH="$PWD/bin:$PATH"
++# If wget finds the openssl program, it uses that instead of our TLS code,
++# and openssl can't connect to local:SOCKET
++wget() { PATH="$PWD/bin" "$PWD/bin/wget" "$@"; }
+ 
+ # Startup
+ mkdir http
+diff --git a/testsuite/uhttpd/uhttpd-tls-wget-post b/testsuite/uhttpd/uhttpd-tls-wget-post
+index c4b651463..aaeb2817f 100755
+--- a/testsuite/uhttpd/uhttpd-tls-wget-post
++++ b/testsuite/uhttpd/uhttpd-tls-wget-post
+@@ -82,12 +82,16 @@ cd "$testdir"
+ ln -s -- "$bb" bin/busybox
+ ln -s -- "$bb" bin/uhttpd
+ ln -s -- "$bb" bin/wget
++ln -s -- "$bb" bin/ssl_client # wget runs it on NOMMU
+ export PATH="$PWD/bin:$PATH"
++# If wget finds the openssl program, it uses that instead of our TLS code,
++# and openssl can't connect to local:SOCKET
++wget() { PATH="$PWD/bin" "$PWD/bin/wget" "$@"; }
+ 
+ # Startup
+ mkdir http
+ echo "$CERT" >test.pem
+-strace -tt -s99 -ff -o ustrace.log -D \
++#strace -tt -s99 -ff -o ustrace.log -D \
+ uhttpd --workers 2 -f -v -h http -T 10 -p local:uhttpd.socket \
+ 	-s local:uhttpd_https.socket -C test.pem >uhttpd.log 2>&1 &
+ UHPID=$!
+@@ -101,7 +105,7 @@ chmod +x http/cgi-bin/cat.sh
+ seq 0 199999 >large.txt # 1288890 byte file
+ md5sum <large.txt | grep -q '^c931b67a146264485f9fc9ea7cecda37  -$' \
+ 	|| die "bug in big file"
+-strace -tt -s99 -ff -o wstrace.log -D \
++#strace -tt -s99 -ff -o wstrace.log -D \
+ wget -q -O RESPONSE.log --post-file large.txt "https://local:uhttpd_https.socket/cgi-bin/cat.sh" \
+ 	|| die "wget GET POST failed"
+ cmp -s large.txt RESPONSE.log || die "FAIL: wget response differs"
+
+From 574a50c85d0b80fc93a5d4c6e293c70d06a0d8dd Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Thu, 31 Dec 2026 08:22:35 +0000
+Subject: [PATCH 2/3] testsuite: uhttpd-linger_close: fix a race
+
+nc sends the request in pieces of 8 KB. If uhttpd answers and closes the
+connection before the last one, nc gets EPIPE and exits with 1. On a
+machine with 8 CPUs, the test failed in 4 of 100 runs, and in 24 of 100
+with 16 busy processes.
+
+Stop uhttpd until nc has sent everything. Then the test passes in 300 of
+300 runs, 200 of them with 16 or 48 busy processes.
+
+Assisted-by: Claude Code (Claude Opus 5.6)
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ testsuite/uhttpd/uhttpd-linger_close | 13 ++++++++++---
+ 1 file changed, 10 insertions(+), 3 deletions(-)
+
+diff --git a/testsuite/uhttpd/uhttpd-linger_close b/testsuite/uhttpd/uhttpd-linger_close
+index 7ec2b3619..76352a0d3 100755
+--- a/testsuite/uhttpd/uhttpd-linger_close
++++ b/testsuite/uhttpd/uhttpd-linger_close
+@@ -1,5 +1,5 @@
+ #!/bin/sh
+-# FEATURE: CONFIG_FEATURE_UNIX_LOCAL CONFIG_NC CONFIG_NC_EXTRA
++# FEATURE: CONFIG_FEATURE_UNIX_LOCAL CONFIG_NC CONFIG_NC_EXTRA CONFIG_LONG_OPTS
+ 
+ # If run by "runtest uhttpd", the script is run in .tmpdir.APPLET/
+ # The output (stdout+err) goes to .tmpdir.APPLET/TESTNAME.stdout.txt
+@@ -35,7 +35,7 @@ export PATH="$PWD/bin:$PATH"
+ # Startup
+ mkdir http
+ #strace -tt -s99 -ff -o ustrace.log -D \
+-uhttpd -f -v -h http -p local:uhttpd.socket >uhttpd.log 2>&1 &
++uhttpd --workers 0 -f -v -h http -p local:uhttpd.socket >uhttpd.log 2>&1 &
+ UHPID=$!
+ trap 'kill $UHPID 2>/dev/null' EXIT
+ sleep 0.1
+@@ -66,7 +66,14 @@ printf 'Hello\n' >http/hello.txt
+ printf 'GET /hello.txt HTTP/1.1\r\nContent-Length: 50000\r\n\r\n'
+ head -c 50000 /dev/zero
+ } >REQUEST.bin
+-nc local:uhttpd.socket <REQUEST.bin >RESPONSE.log || die "FAIL: nc exited with $?"
++# Stop the server ("--workers 0": it is one process) until nc has sent everything:
++# if it closes the connection earlier, nc gets EPIPE and exits with 1
++kill -STOP $UHPID
++nc local:uhttpd.socket <REQUEST.bin >RESPONSE.log &
++NCPID=$!
++sleep 0.1
++kill -CONT $UHPID
++wait $NCPID || die "FAIL: nc exited with $?"
+ # Date, Last-Modified, ETag vary: drop them. Keep CRs: CRLF correctness is part of the test.
+ # (not grep -v: it adds a newline if the last line has none)
+ sed -e '/^Date: /d' -e '/^Last-Modified: /d' -e '/^ETag: /d' RESPONSE.log >RESPONSE.cmp
+
+From 6ff5af5f79b248953484096bfca7ee6c97af74ed Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Thu, 31 Dec 2026 11:12:19 +0000
+Subject: [PATCH 3/3] testsuite: uhttpd-431-many-headers: fix a race
+
+uhttpd responds and closes the connection as soon as it sees line 101.
+If nc was not done with writing, it got EPIPE and exited without reading
+the response: the test failed 9 times in 2500 runs.
+
+Send the request from a file. Then line 101 is in the last write. It did
+not fail in 3000 runs.
+
+Assisted-by: Claude Code (Claude Opus 5.6)
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ testsuite/uhttpd/uhttpd-431-many-headers | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/testsuite/uhttpd/uhttpd-431-many-headers b/testsuite/uhttpd/uhttpd-431-many-headers
+index 242812877..a8dd55632 100755
+--- a/testsuite/uhttpd/uhttpd-431-many-headers
++++ b/testsuite/uhttpd/uhttpd-431-many-headers
+@@ -59,7 +59,11 @@ send_with_n_headers() { # send_with_n_headers COUNT >RESPONSE
+ printf 'Hello\n' >http/hello.txt
+ 
+ # 2 + 99 = 101 lines: over the limit
+-send_with_n_headers 99 | nc local:uhttpd.socket >RESPONSE.log || true
++# (from a file, not from a pipe: uhttpd responds and closes the connection
++# when it sees line 101. If nc has more to send then, it gets EPIPE
++# and exits without reading the response)
++send_with_n_headers 99 >REQUEST.txt
++nc local:uhttpd.socket <REQUEST.txt >RESPONSE.log || true
+ # Date varies: drop it. Keep CRs: CRLF correctness is part of the test.
+ # (not grep -v: it adds a newline if the last line has none)
+ sed -e '/^Date: /d' -e '/^Last-Modified: /d' -e '/^ETag: /d' RESPONSE.log >RESPONSE.cmp

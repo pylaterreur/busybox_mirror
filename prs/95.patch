@@ -1,0 +1,83 @@
+From 6fa5052ee91238f3f66058960c1f0c196735cfb5 Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Wed, 30 Dec 2026 13:57:30 +0000
+Subject: [PATCH] ssl_client: exit on stdin EOF only with -e -s, as before
+ 1.38.0
+
+Since 61055ef90 "ssl_server: new applet, not functional yet", -s FD
+always exits when stdin ends, and -e only means "-e PROG" and turns -s
+off. Before, -e together with -s asked for that exit, and -s alone kept
+relaying the server's data after stdin ended.
+
+wget on NOMMU runs "ssl_client -s3 -n HOST" for https:// and adds -e
+for the control connection of ftps://. With CONFIG_NOMMU=y:
+
+- https://: wget shuts its side down for writing after the request,
+  ssl_client exits before the response comes:
+	wget: error getting response: No such file or directory
+- ftps://: ssl_client only prints its usage:
+	Usage: ssl_client [-n SNI] { -s FD [-r FD] | HOST | -e PROG ARGS }
+	wget: error getting response
+
+Let -e and -s combine again, and exit on stdin EOF only then. -e without
+-s and -r still runs PROG.
+
+function                                             old     new   delta
+ssl_client_main                                      425     444     +19
+.rodata                                           105154  105133     -21
+------------------------------------------------------------------------------
+(add/remove: 0/0 grow/shrink: 1/1 up/down: 19/-21)             Total: -2 bytes
+
+Assisted-by: Claude Code (Claude Opus 5.5)
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ networking/ssl_client.c | 13 ++++++-------
+ 1 file changed, 6 insertions(+), 7 deletions(-)
+
+diff --git a/networking/ssl_client.c b/networking/ssl_client.c
+index 2d923ef06..6d5b06eda 100644
+--- a/networking/ssl_client.c
++++ b/networking/ssl_client.c
+@@ -15,7 +15,7 @@
+ //kbuild:lib-$(CONFIG_SSL_CLIENT) += ssl_client.o
+ 
+ //usage:#define ssl_client_trivial_usage
+-//usage:       "[-n SNI] { -s FD [-r FD] | HOST | -e PROG ARGS }"
++//usage:       "[-n SNI] { [-e] -s FD [-r FD] | HOST | -e PROG ARGS }"
+ //usage:#define ssl_client_full_usage ""
+ 
+ #include "libbb.h"
+@@ -38,12 +38,10 @@ int ssl_client_main(int argc UNUSED_PARAM, char **argv)
+ 	tls = new_tls_state();
+ 
+ 	/* "+": stop on first non-option */
+-	opt = getopt32(argv, "^+" "s:+r:+n:e" "\0"
+-		"e--s:e--r:s--e:r--e", &tls->ofd, &tls->ifd, &sni
+-	);
++	opt = getopt32(argv, "+" "s:+r:+n:e", &tls->ofd, &tls->ifd, &sni);
+ 	argv += optind;
+ 
+-	if (opt & OPT_e) {
++	if ((opt & (OPT_e|OPT_s|OPT_r)) == OPT_e) {
+ 		/* -e PROG: run PROG and talk TLS to its stdin/stdout */
+ 		// Talk to local HTTP server behind local TLS server:
+ 		// printf "GET / HTTP/1.1\r\n\r\n" | ssl_client -e ssl_server -d PRIVKEY.der -e httpd -i
+@@ -89,7 +87,7 @@ int ssl_client_main(int argc UNUSED_PARAM, char **argv)
+ 		tls->ifd = tls->ofd = create_and_connect_stream_or_die(argv[0], 443);
+ 
+ 	} else {
+-		/* -s FD [-r FD] */
++		/* [-e] -s FD [-r FD] */
+ 		if (!(opt & OPT_s) || argv[0])
+ 			bb_show_usage();
+ 		if (!(opt & OPT_r)) {
+@@ -100,7 +98,8 @@ int ssl_client_main(int argc UNUSED_PARAM, char **argv)
+ 
+ 	tls_handshake(tls, sni);
+ 
+-	exit_if_stdin_closed = (opt & OPT_s) ? TLSLOOP_EXIT_ON_LOCAL_EOF : 0;
++	/* -e with -s: exit when stdin is closed */
++	exit_if_stdin_closed = (opt & OPT_e) && (opt & OPT_s) ? TLSLOOP_EXIT_ON_LOCAL_EOF : 0;
+ 	tls_run_copy_loop(tls, /*flags*/ exit_if_stdin_closed);
+ 
+ 	return EXIT_SUCCESS;

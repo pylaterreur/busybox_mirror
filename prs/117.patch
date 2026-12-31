@@ -1,0 +1,127 @@
+From 2680281576dda9937507d2e4d3b657f4b9e62961 Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Thu, 31 Dec 2026 11:32:34 +0000
+Subject: [PATCH] wget: don't leave the TLS child behind
+
+If wget gives up after -T SEC, or is killed, its TLS child goes on
+waiting for the server. If the server neither responds nor closes the
+connection, it waits forever. The openssl helper does the same.
+
+The child still has wget's stderr. So this waits forever, too:
+
+err=`wget -T 5 -O FILE https://... 2>&1`
+
+This happens with real servers: after runs with -T 20 over 2900 sites,
+124 such processes were still there 16 minutes later.
+
+Ask the kernel to send SIGTERM to the child when wget exits, as uhttpd
+and sendmail do.
+
+function                                             old     new   delta
+spawn_https_helper_openssl                           570     583     +13
+spawn_ssl_client                                     275     286     +11
+------------------------------------------------------------------------------
+(add/remove: 0/0 grow/shrink: 2/0 up/down: 24/0)               Total: 24 bytes
+
+Assisted-by: Claude Code (Claude Opus 5.6)
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ networking/wget.c                     | 10 +++++
+ testsuite/wget/wget-timeout-tls-child | 53 +++++++++++++++++++++++++++
+ 2 files changed, 63 insertions(+)
+ create mode 100755 testsuite/wget/wget-timeout-tls-child
+
+diff --git a/networking/wget.c b/networking/wget.c
+index 5cdef1935..dd5db9215 100644
+--- a/networking/wget.c
++++ b/networking/wget.c
+@@ -174,6 +174,14 @@
+ //usage:     "\n	-Y on/off	Use proxy"
+ 
+ #include "libbb.h"
++#if defined(__linux__)
++# include <sys/prctl.h>
++// For the TLS child: if the server neither responds nor closes the connection,
++// it would run forever after we gave up
++# define die_with_parent() prctl(PR_SET_PDEATHSIG, SIGTERM)
++#else
++# define die_with_parent() ((void)0)
++#endif
+ 
+ #if 0
+ # define log_io(...) bb_error_msg(__VA_ARGS__)
+@@ -744,6 +752,7 @@ static int spawn_https_helper_openssl(const char *host, unsigned port)
+ 		char *argv[13];
+ 		char **argp;
+ 
++		die_with_parent();
+ 		close(sp[0]);
+ 		xmove_fd(sp[1], 0);
+ 		xdup2(0, 1);
+@@ -834,6 +843,7 @@ static void spawn_ssl_client(const char *host, int network_fd, int flags)
+ 	pid = BB_MMU ? xfork() : xvfork();
+ 	if (pid == 0) {
+ 		/* Child */
++		die_with_parent();
+ 		close(sp[0]);
+ 		xmove_fd(sp[1], 0);
+ 		xdup2(0, 1);
+diff --git a/testsuite/wget/wget-timeout-tls-child b/testsuite/wget/wget-timeout-tls-child
+new file mode 100755
+index 000000000..8e2e8422e
+--- /dev/null
++++ b/testsuite/wget/wget-timeout-tls-child
+@@ -0,0 +1,53 @@
++#!/bin/sh
++# FEATURE: CONFIG_FEATURE_UNIX_LOCAL CONFIG_FEATURE_WGET_HTTPS CONFIG_FEATURE_WGET_TIMEOUT
++# FEATURE: CONFIG_TCPSVD
++
++set -e
++
++die() { printf '%s\n' "${0##*/}: $*" >&2; exit 1; }
++
++# If run as "sh [-x] testsuite/APPLET/THIS_TEST", use busybox from cwd:
++if test -x ./busybox; then
++	bb="$PWD/busybox"
++else
++	bb=`command -v busybox` || die "No busybox"
++	echo "Testing this busybox binary: $bb"
++fi
++
++# Prep
++testdir="${0##*/}.testdir"
++rm -rf "$testdir"
++mkdir -p "$testdir/bin"
++cd "$testdir"
++for a in wget ssl_client tcpsvd; do
++	ln -s -- "$bb" bin/$a
++done
++# This server never responds. It exits when the connection is closed:
++# when wget and its TLS child have exited
++cat >server.sh <<'EOF'
++echo $$ >server.pid
++exec cat >request.bin
++EOF
++
++# Startup
++bin/tcpsvd local:https.socket 0 sh server.sh &
++SVPID=$!
++trap 'kill $SVPID 2>/dev/null' EXIT
++sleep 0.1
++
++# Tests
++# Without other programs in PATH, wget does not find openssl
++if PATH="$PWD/bin" bin/wget -q -T 1 -t 1 -O out.txt https://local:https.socket/ 2>err.txt; then
++	die "FAIL: no response, but exit code is 0"
++fi
++sleep 1
++test -s request.bin || die "FAIL: no TLS handshake: `cat err.txt`"
++if kill "`cat server.pid`" 2>/dev/null; then
++	die "FAIL: the TLS child still runs"
++fi
++echo "PASS: ${0##*/}"
++
++# Cleanup
++kill $SVPID
++wait
++trap - EXIT

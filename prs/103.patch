@@ -1,0 +1,88 @@
+From 0382f62d3927c8029dfa6b52a8b8594a09d6223f Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Thu, 31 Dec 2026 04:55:49 +0000
+Subject: [PATCH] tls: accept server certificates with a secp384r1 key
+
+find_key_in_der_cert() compares the algorithm of the key together with
+the header of its SEQUENCE. The length in this header, 0x13, is right
+only for prime256v1. For secp384r1 it is 0x10, so ssl_client and wget
+exit with "not RSA or ECDSA cert". The curve does not matter here:
+the key is not used.
+
+This is not rare: of the 2928 sites in the Tranco top 4000 which accept
+our ClientHello, 167 send such a certificate (stackoverflow.com, for
+example).
+
+Compare only the OID.
+
+function                                             old     new   delta
+------------------------------------------------------------------------------
+tls_handshake                                       1872    1873      +1
+static.OID_ECDSA_KEY_ALG                              11       9      -2
+------------------------------------------------------------------------------
+(add/remove: 0/0 grow/shrink: 1/1 up/down: 1/-2)               Total: -1 bytes
+
+Assisted-by: Claude Code (Claude Opus 5.6)
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ networking/tls.c | 36 ++++++++++++++++++++++++++++++++++--
+ 1 file changed, 34 insertions(+), 2 deletions(-)
+
+diff --git a/networking/tls.c b/networking/tls.c
+index a24c87cb8..3fec5bf73 100644
+--- a/networking/tls.c
++++ b/networking/tls.c
+@@ -1666,7 +1666,7 @@ static void find_key_in_der_cert(tls_state_t *tls, uint8_t *der, int len)
+ 			//0x05,0x00, // NULL
+ 		};
+ 		static const uint8_t OID_ECDSA_KEY_ALG[] ALIGN1 = {
+-			0x30,0x13, // SEQ 0x13 bytes
++			//0x30,0x13, // SEQ 0x13 bytes for prime256v1, 0x10 for secp384r1
+ 			0x06,0x07, 0x2a,0x86,0x48,0xce,0x3d,0x02,0x01,      //OID_ECDSA_KEY_ALG 42.134.72.206.61.2.1
+ 		//allow any curve code for now...
+ 		//	0x06,0x08, 0x2a,0x86,0x48,0xce,0x3d,0x03,0x01,0x07, //OID_EC_prime256v1 42.134.72.206.61.3.1.7
+@@ -1680,7 +1680,7 @@ static void find_key_in_der_cert(tls_state_t *tls, uint8_t *der, int len)
+ 			dbg("RSA key");
+ 			tls->flags |= GOT_CERT_RSA_KEY_ALG;
+ 		} else
+-		if (memcmp(der, OID_ECDSA_KEY_ALG, sizeof(OID_ECDSA_KEY_ALG)) == 0) {
++		if (memcmp(der + 2, OID_ECDSA_KEY_ALG, sizeof(OID_ECDSA_KEY_ALG)) == 0) {
+ 			dbg("ECDSA key");
+ 			//UNUSED: tls->flags |= GOT_CERT_ECDSA_KEY_ALG;
+ 		} else {
+@@ -3710,3 +3710,35 @@ int FAST_FUNC tls_send_close_notify(tls_state_t *tls)
+ }
+ # endif // TLS_ASYNC
+ #endif // TLS_SERVER
++
++#if ENABLE_UNIT_TEST
++
++BBUNIT_DEFINE_TEST(find_key_in_der_cert)
++{
++	/* A certificate with a secp384r1 key.
++	 * Items which are not looked at are empty.
++	 */
++	static const uint8_t cert[] ALIGN1 = {
++		0x30,0x24, 0x30,0x22, 0x02,0x01,0x01, 0x30,0x00, 0x30,0x00, 0x30,0x00, 0x30,0x00,
++		0x30,0x15, 0x30,0x10,
++			0x06,0x07, 0x2a,0x86,0x48,0xce,0x3d,0x02,0x01, // ecPublicKey
++			0x06,0x05, 0x2b,0x81,0x04,0x00,0x22, // secp384r1
++		0x03,0x01,0x00,
++	};
++	tls_state_t *tls = new_tls_state();
++	smallint died = 1;
++
++#if TLS_ASYNC
++	if (setjmp(tls->err.jmp) == 0)
++#endif
++	{
++		find_key_in_der_cert(tls, (uint8_t*)cert, sizeof(cert));
++		died = 0;
++	}
++	free(tls);
++	BBUNIT_ASSERT_FALSE(died);
++
++	BBUNIT_ENDTEST;
++}
++
++#endif /* ENABLE_UNIT_TEST */

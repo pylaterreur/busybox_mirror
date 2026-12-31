@@ -1,0 +1,73 @@
+From 623ceca51d036ce094b974af3a7130f09e696d9c Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Thu, 31 Dec 2026 04:06:57 +0000
+Subject: [PATCH] libbb: hmac: don't use a buffer outside of its scope
+
+hmac_begin() replaces a key which is longer than the hash block (64
+bytes) with its hash. That hash is in tempkey[], which is declared in
+the "if" block but is still used after it. This is undefined behavior:
+AddressSanitizer reports a stack-use-after-scope, and clang 21 with
+-O2 -flto makes code where the MAC does not depend on the key.
+
+Nobody uses such long keys now: TLS secrets have up to 48 bytes, MAC
+keys up to 32, and the keys in yescrypt up to 64.
+
+The unit test is test case 6 of RFC 4231. It fails on master with
+CONFIG_DEBUG_SANITIZE.
+
+The code size does not change.
+
+Assisted-by: Claude Code (Claude Opus 5.6)
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ libbb/hash_hmac.c | 26 +++++++++++++++++++++++++-
+ 1 file changed, 25 insertions(+), 1 deletion(-)
+
+diff --git a/libbb/hash_hmac.c b/libbb/hash_hmac.c
+index 9e48e0f51..023de6b4a 100644
+--- a/libbb/hash_hmac.c
++++ b/libbb/hash_hmac.c
+@@ -25,6 +25,7 @@ void FAST_FUNC hmac_begin(hmac_ctx_t *ctx, const uint8_t *key, unsigned key_size
+ #endif
+ 	uint8_t key_xor_ipad[SHA2_INSIZE];
+ 	uint8_t key_xor_opad[SHA2_INSIZE];
++	uint8_t tempkey[SHA1_OUTSIZE < SHA256_OUTSIZE ? SHA256_OUTSIZE : SHA1_OUTSIZE];
+ 	unsigned i;
+ 
+ 	// "The authentication key can be of any length up to INSIZE, the
+@@ -32,7 +33,6 @@ void FAST_FUNC hmac_begin(hmac_ctx_t *ctx, const uint8_t *key, unsigned key_size
+ 	// than INSIZE bytes will first hash the key using H and then use the
+ 	// resultant OUTSIZE byte string as the actual key to HMAC."
+ 	if (key_size > SHA2_INSIZE) {
+-		uint8_t tempkey[SHA1_OUTSIZE < SHA256_OUTSIZE ? SHA256_OUTSIZE : SHA1_OUTSIZE];
+ 		/* use ctx->hashed_key_xor_ipad as scratch ctx */
+ 		begin(&ctx->hashed_key_xor_ipad);
+ 		md5sha_hash(&ctx->hashed_key_xor_ipad, key, key_size);
+@@ -105,3 +105,27 @@ unsigned FAST_FUNC hmac_peek_hash(hmac_ctx_t *ctx, uint8_t *out, ...)
+ 
+ 	return hmac_end(&tmpctx, out);
+ }
++
++#if ENABLE_UNIT_TEST
++
++BBUNIT_DEFINE_TEST(hmac_long_key)
++{
++	/* RFC 4231, test case 6 */
++	static const char data[] ALIGN1 = "Test Using Larger Than Block-Size Key - Hash Key First";
++	static const uint8_t expected[SHA256_OUTSIZE] ALIGN1 = {
++		0x60, 0xe4, 0x31, 0x59, 0x1e, 0xe0, 0xb6, 0x7f,
++		0x0d, 0x8a, 0x26, 0xaa, 0xcb, 0xf5, 0xb7, 0x7f,
++		0x8e, 0x0b, 0xc6, 0x21, 0x37, 0x28, 0xc5, 0x14,
++		0x05, 0x46, 0x04, 0x0f, 0x0e, 0xe3, 0x7f, 0x54,
++	};
++	uint8_t key[131];
++	uint8_t mac[SHA256_OUTSIZE];
++
++	memset(key, 0xaa, sizeof(key));
++	hmac_block(key, sizeof(key), sha256_begin, data, sizeof(data) - 1, mac);
++	BBUNIT_ASSERT_EQ(0, memcmp(expected, mac, sizeof(mac)));
++
++	BBUNIT_ENDTEST;
++}
++
++#endif /* ENABLE_UNIT_TEST */

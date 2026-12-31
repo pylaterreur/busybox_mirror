@@ -1,0 +1,53 @@
+From f368b44c552a4b5a61b3dc0bd082c31e5e21061c Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Thu, 31 Dec 2026 02:35:02 +0000
+Subject: [PATCH] rpm: fix build on variable page size architectures
+
+Since commit 9e5f177087 ("rpm: check tag value accesses to fit into
+RPM header"), the corrupted-data checks rely on G.mapsize being the
+exact size of the header store. That commit therefore stopped rounding
+the mmap() length up to a page boundary (mmap() does not require the
+length to be page-aligned) and commented out the now-unused "pagesize"
+member of struct globals together with the G_pagesize macro.
+
+It left behind the two INIT_PAGESIZE(G.pagesize) calls in rpm_main()
+and rpm2cpio_main(). On fixed page size architectures (x86, 32-bit ARM,
+RISC-V) INIT_PAGESIZE() expands to ((void)0), so the leftover is a
+no-op and the build succeeds. Everywhere else (powerpc, s390x, 64-bit
+ARM, mips, ...) it expands to (G.pagesize) = getpagesize(), and the
+build fails:
+
+  archival/rpm.c:415:24: error: 'struct globals' has no member named 'pagesize'
+  archival/rpm.c:582:24: error: 'struct globals' has no member named 'pagesize'
+
+Nothing reads G.pagesize anymore, so remove the two calls. On fixed
+page size architectures the generated code is unchanged (bloat-o-meter:
+0 bytes); on the others rpm.o no longer emits the dead getpagesize()
+call and store.
+
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Assisted-by: Claude Code (Claude Opus 4.8)
+---
+ archival/rpm.c | 2 --
+ 1 file changed, 2 deletions(-)
+
+diff --git a/archival/rpm.c b/archival/rpm.c
+index e282c5f9f..ab6ab998d 100644
+--- a/archival/rpm.c
++++ b/archival/rpm.c
+@@ -412,7 +412,6 @@ int rpm_main(int argc, char **argv)
+ 	int opt, func = 0;
+ 
+ 	INIT_G();
+-	INIT_PAGESIZE(G.pagesize);
+ 
+ 	while ((opt = getopt(argc, argv, "iqpldc")) != -1) {
+ 		switch (opt) {
+@@ -579,7 +578,6 @@ int rpm2cpio_main(int argc UNUSED_PARAM, char **argv)
+ 	int rpm_fd;
+ 
+ 	INIT_G();
+-	INIT_PAGESIZE(G.pagesize);
+ 
+ 	rpm_fd = rpm_gettags(argv[1]);
+ 

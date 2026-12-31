@@ -1,0 +1,385 @@
+From 4242de84a5662a8915edf39e29988736678e51a4 Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Thu, 31 Dec 2026 10:16:05 +0000
+Subject: [PATCH 1/2] wget: send POST data before waiting for the response
+
+Since commit 63aa3486a, wget sends POST data only after it got the
+headers of the response. But most servers read the whole request before
+they respond. With them, wget waited until "download timed out".
+
+Send the data first, until there is something to read.
+
+Fix more problems which came with that commit. Version 1.38.0 does not
+have them:
+
+--post-data was sent only once: not after a redirect, not on a retry,
+not to the next URL.
+
+shutdown(SHUT_WR) was called without TLS, too. nginx and Cloudflare do
+not like that, as a comment here says.
+
+If the response came before all of --post-file FILE was sent, FILE was
+never closed.
+
+function                                             old     new   delta
+static.send_postdata                                   -     240    +240
+wget_main                                           3743    3917    +174
+retrieve_file_data                                  1069     863    -206
+------------------------------------------------------------------------------
+(add/remove: 1/0 grow/shrink: 1/1 up/down: 414/-206)          Total: 208 bytes
+
+Assisted-by: Claude Code (Claude Opus 5.6)
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ networking/wget.c                     |  49 ++++++++++--
+ testsuite/uhttpd/uhttpd-tls-wget-post |   7 ++
+ testsuite/wget/wget-post              | 110 ++++++++++++++++++++++++++
+ 3 files changed, 158 insertions(+), 8 deletions(-)
+ create mode 100755 testsuite/wget/wget-post
+
+diff --git a/networking/wget.c b/networking/wget.c
+index 5cdef1935..c8327c62b 100644
+--- a/networking/wget.c
++++ b/networking/wget.c
+@@ -264,6 +264,7 @@ struct globals {
+ 	char *dir_prefix;
+ #if ENABLE_FEATURE_WGET_LONG_OPTIONS
+ 	char *post_str;
++	char *post_ptr; // what is not sent yet of post_str
+ 	char *post_file;
+ 	int post_fd; // fd of --post-file
+ 	unsigned long long post_size; // remaining bytes to send (post_str or post_file)
+@@ -976,8 +977,8 @@ static int send_postdata(int fd, unsigned size)
+ 		if (size == 0) // already done?
+ 			return 1; // "do not poll for writability"
+ 		if (G.post_str) {
+-			memcpy(buf, G.post_str, size);
+-			G.post_str += size;
++			memcpy(buf, G.post_ptr, size);
++			G.post_ptr += size;
+ 		} else {
+ 			// callers are careful to never call with size > sizeof(buf)
+ 			xread(G.post_fd, buf, size);
+@@ -995,17 +996,36 @@ static int send_postdata(int fd, unsigned size)
+ 	G.post_rem -= size;
+ 	G.post_size -= size;
+ 	if (G.post_size == 0) {
+-		if (G.post_str)
+-			G.post_str = NULL;
+-		else // wget --post-file FILE URL1 URL2 ... URL999: do not accumulate open fds
++		if (!G.post_str) // wget --post-file FILE URL1 URL2 ... URL999: do not accumulate open fds
+ 			close(G.post_fd);
+-		shutdown(fd, SHUT_WR);
++		// Only the SSL helper needs this. nginx is shocked to see SHUT_WR on non-HTTPS
++		if (G_post_hack_delay)
++			shutdown(fd, SHUT_WR);
+ 		return 1; // "do not poll for writability"
+ 	}
+ 	if (G.post_rem != 0)
+ 		memmove(buf, buf + size, G.post_rem);
+ 	return 0;
+ }
++
++// Many servers want all POST data before they respond.
++// Send it, until the response starts: then retrieve_file_data() sends the rest
++static void send_postdata_before_response(int fd)
++{
++	struct pollfd polldata;
++
++	polldata.fd = fd;
++	polldata.events = POLLIN|POLLOUT;
++	ndelay_on(fd);
++	do {
++		set_alarm();
++		safe_poll(&polldata, 1, -1);
++	} while (polldata.revents == POLLOUT
++	 && send_postdata(fd, sizeof(G.post_buf)) == 0
++	);
++	clear_alarm();
++	ndelay_off(fd);
++}
+ #endif
+ 
+ /* Return 0 if successful, !0 if partial file gotten and then got EOF or error */
+@@ -1306,6 +1326,15 @@ static void download_one_url(const char *url)
+ 	/*G.content_len = 0; - redundant, got_clen = 0 is enough */
+ 	G.got_clen = 0;
+ 	G.chunked = 0;
++#if ENABLE_FEATURE_WGET_LONG_OPTIONS
++	if (G.post_size != 0) {
++		/* The last response came before all POST data was sent */
++		G.post_size = 0;
++		G.post_rem = 0;
++		if (!G.post_str)
++			close(G.post_fd);
++	}
++#endif
+ 	if (!ENABLE_FEATURE_WGET_FTP
+ 	 || use_proxy || target.protocol[0] != 'f' /*not ftp[s]*/
+ 	) {
+@@ -1399,6 +1428,7 @@ static void download_one_url(const char *url)
+ 			goto send_post_headers;
+ 		}
+ 		if (G.post_str) {
++			G.post_ptr = G.post_str;
+ 			G.post_size = strlen(G.post_str);
+  send_post_headers:
+ 			/* If user did not override it... */
+@@ -1435,8 +1465,7 @@ static void download_one_url(const char *url)
+ 				// This helps:
+ 				shutdown(fileno(sfp), SHUT_WR);
+ 			}
+-			// else: --post-file: POST data is sent from retrieve_file_data(),
+-			// keep our write side open until it's all sent
++			// else: keep our write side open until all POST data is sent
+ 		}
+ #endif
+ 
+@@ -1444,6 +1473,10 @@ static void download_one_url(const char *url)
+ 		 * Retrieve HTTP response line and check for "200" status code.
+ 		 */
+  read_response:
++#if ENABLE_FEATURE_WGET_LONG_OPTIONS
++		if (G.post_size != 0)
++			send_postdata_before_response(fileno(sfp));
++#endif
+ 		fgets_trim_sanitize(sfp, "  %s\n");
+ 
+ 		str = G.wget_buf;
+diff --git a/testsuite/uhttpd/uhttpd-tls-wget-post b/testsuite/uhttpd/uhttpd-tls-wget-post
+index c4b651463..2ec9611a4 100755
+--- a/testsuite/uhttpd/uhttpd-tls-wget-post
++++ b/testsuite/uhttpd/uhttpd-tls-wget-post
+@@ -106,6 +106,13 @@ wget -q -O RESPONSE.log --post-file large.txt "https://local:uhttpd_https.socket
+ 	|| die "wget GET POST failed"
+ cmp -s large.txt RESPONSE.log || die "FAIL: wget response differs"
+ 
++# A server which reads everything before it responds
++printf '#!/bin/sh\nn=`wc -c`\necho "Content-Type: text/plain"\necho\necho $n\n' >http/cgi-bin/size.sh
++chmod +x http/cgi-bin/size.sh
++wget -q -T 60 -O RESPONSE.log --post-file large.txt "https://local:uhttpd_https.socket/cgi-bin/size.sh" \
++	|| die "wget POST to size.sh failed"
++test "`cat RESPONSE.log`" = 1288890 || die "FAIL: wget response from size.sh differs"
++
+ echo "PASS: ${0##*/}"
+ 
+ # Cleanup
+diff --git a/testsuite/wget/wget-post b/testsuite/wget/wget-post
+new file mode 100755
+index 000000000..a9bcdc8fa
+--- /dev/null
++++ b/testsuite/wget/wget-post
+@@ -0,0 +1,110 @@
++#!/bin/sh
++# FEATURE: CONFIG_FEATURE_UNIX_LOCAL CONFIG_FEATURE_WGET_LONG_OPTIONS CONFIG_FEATURE_WGET_TIMEOUT CONFIG_TCPSVD CONFIG_TIMEOUT
++
++set -e
++
++die() { printf '%s\n' "${0##*/}: $*" >&2; exit 1; }
++
++# If run as "sh [-x] testsuite/APPLET/THIS_TEST", use busybox from cwd:
++if test -x ./busybox; then
++	bb="$PWD/busybox"
++else
++	bb=`command -v busybox` || die "No busybox"
++	echo "Testing this busybox binary: $bb"
++fi
++
++# Prep
++testdir="${0##*/}.testdir"
++rm -rf "$testdir"
++mkdir "$testdir"
++cd "$testdir"
++# Like many servers, this one reads all POST data before it responds.
++# Request number N goes to the file "bodyN"
++cat >httpd.sh <<'EOF'
++echo >>log
++n=`grep -c '' log`
++len=0
++while read -r name value && test ${#name} -gt 1; do
++	case $name in
++	Content-Length:) len=${value%?};;
++	esac
++done
++if test -e early$n; then
++	# This one does not read the data
++	cat early$n
++	exec sleep 3
++fi
++if test -e send100; then
++	printf 'HTTP/1.1 100 Continue\r\n\r\n'
++fi
++head -c $len >body$n
++if test -e open; then
++	# Servers may take EOF for the end of the client
++	"$bb" timeout 1 cat >/dev/null && rm open
++fi
++if test -e answer$n; then
++	cat answer$n
++else
++	printf 'HTTP/1.1 200 OK\r\n\r\nHello'
++fi
++EOF
++
++# Startup
++export bb
++"$bb" tcpsvd local:http.socket 0 sh httpd.sh &
++SVPID=$!
++trap 'kill $SVPID 2>/dev/null' EXIT
++sleep 0.1
++
++# Tests
++url=http://local:http.socket/
++post() {
++	rm -f log body*
++	"$bb" wget -q -T 5 -O out.txt "$@" 2>err.txt || die "FAIL: $*: `cat err.txt`"
++}
++post --post-data 'a=1&b=2' $url
++test "`cat body1`" = 'a=1&b=2' || die "FAIL: POST data"
++test "`cat out.txt`" = Hello || die "FAIL: response"
++
++# More than the socket's buffers can take
++{ seq 0 49999; printf '\0\n'; seq 50000 99999; } >file
++post --post-file file $url
++cmp -s file body1 || die "FAIL: POST data from a file"
++
++>send100
++post --post-file file $url
++cmp -s file body1 || die "FAIL: POST data after '100 Continue'"
++rm send100
++
++>open
++post --post-file file $url
++test -e open || die "FAIL: wget closed the connection for writing"
++rm open
++
++post --post-data 'a=1&b=2' $url $url
++test "`cat body2`" = 'a=1&b=2' || die "FAIL: POST data for the second URL"
++
++printf 'HTTP/1.1 307 Temporary Redirect\r\nLocation: /b\r\n\r\n' >answer1
++post --post-data 'a=1&b=2' $url
++test "`cat body2`" = 'a=1&b=2' || die "FAIL: POST data after a redirect"
++post --post-file file $url
++cmp -s file body2 || die "FAIL: POST data from a file after a redirect"
++
++# Files of incomplete uploads must be closed, the next upload starts anew
++for i in 1 2 3 4 5 6 7 8 9 10; do
++	cp answer1 early$i
++done
++(ulimit -n 12; post --post-file file $url)
++cmp -s file body11 || die "FAIL: POST data after 10 incomplete uploads"
++
++>early1
++if (post -T 1 --post-file file $url) 2>/dev/null; then
++	die "FAIL: no response, but exit code is 0"
++fi
++grep -q "timed out" err.txt || die "FAIL: no response, but no timeout: `cat err.txt`"
++echo "PASS: ${0##*/}"
++
++# Cleanup
++kill $SVPID
++wait
++trap - EXIT
+
+From c5a6e38710f7887650c4fad7b4e58594dd9fefd8 Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Thu, 31 Dec 2026 10:52:41 +0000
+Subject: [PATCH 2/2] wget: fix --post-file for pipes
+
+Since commit 63aa3486a, wget takes the size of the POST data from
+fstat(). Pipes have no size: with "CMD | wget --post-file -" or
+"wget --post-file <(CMD)", it sent an empty body, and exited with 0.
+
+Read such files into memory, as before that commit. Do the same with
+stdin if it is a file: it can be read only once, but we need the data
+again after a redirect, on a retry and for the next URL.
+
+function                                             old     new   delta
+wget_main                                           3917    3992     +75
+------------------------------------------------------------------------------
+(add/remove: 0/0 grow/shrink: 1/0 up/down: 75/0)               Total: 75 bytes
+
+Assisted-by: Claude Code (Claude Opus 5.6)
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ networking/wget.c                     | 15 +++++++++++----
+ testsuite/uhttpd/uhttpd-tls-wget-post |  6 ++++++
+ testsuite/wget/wget-post              | 11 +++++++++++
+ 3 files changed, 28 insertions(+), 4 deletions(-)
+
+diff --git a/networking/wget.c b/networking/wget.c
+index c8327c62b..c71ba7a75 100644
+--- a/networking/wget.c
++++ b/networking/wget.c
+@@ -265,6 +265,7 @@ struct globals {
+ #if ENABLE_FEATURE_WGET_LONG_OPTIONS
+ 	char *post_str;
+ 	char *post_ptr; // what is not sent yet of post_str
++	size_t post_len; // length of post_str if it was read from a pipe or stdin
+ 	char *post_file;
+ 	int post_fd; // fd of --post-file
+ 	unsigned long long post_size; // remaining bytes to send (post_str or post_file)
+@@ -1422,14 +1423,20 @@ static void download_one_url(const char *url)
+ 		if (G.post_file) {
+ 			G.post_fd = xopen_stdin(G.post_file);
+ 			G.post_size = xfstat_size(G.post_fd, G.post_file);
+-			if (G.post_size == 0)
+-				close(G.post_fd);
+ 			//G.post_str = NULL; // already is, ensured by main()
+-			goto send_post_headers;
++			if (G.post_size != 0 && G.post_fd != STDIN_FILENO)
++				goto send_post_headers;
++			// Pipes have no size, and stdin can be read only once:
++			// use post_str (for the next URLs, too)
++			G.post_len = INT_MAX - 4095;
++			G.post_str = xmalloc_read(G.post_fd, &G.post_len);
++			if (!G.post_str)
++				bb_simple_perror_msg_and_die(G.post_file);
++			G.post_file = NULL;
+ 		}
+ 		if (G.post_str) {
+ 			G.post_ptr = G.post_str;
+-			G.post_size = strlen(G.post_str);
++			G.post_size = G.post_len ? G.post_len : strlen(G.post_str);
+  send_post_headers:
+ 			/* If user did not override it... */
+ 			if (!USR_HEADER_CONTENT_TYPE) {
+diff --git a/testsuite/uhttpd/uhttpd-tls-wget-post b/testsuite/uhttpd/uhttpd-tls-wget-post
+index 2ec9611a4..a30d821cf 100755
+--- a/testsuite/uhttpd/uhttpd-tls-wget-post
++++ b/testsuite/uhttpd/uhttpd-tls-wget-post
+@@ -113,6 +113,12 @@ wget -q -T 60 -O RESPONSE.log --post-file large.txt "https://local:uhttpd_https.
+ 	|| die "wget POST to size.sh failed"
+ test "`cat RESPONSE.log`" = 1288890 || die "FAIL: wget response from size.sh differs"
+ 
++# POST data from stdin, for two URLs
++wget -q -T 60 -O - --post-file - "https://local:uhttpd_https.socket/cgi-bin/size.sh" \
++	"https://local:uhttpd_https.socket/cgi-bin/size.sh" <large.txt >RESPONSE.log \
++	|| die "wget POST from stdin failed"
++printf '1288890\n1288890\n' | cmp -s - RESPONSE.log || die "FAIL: wget responses to POST from stdin differ"
++
+ echo "PASS: ${0##*/}"
+ 
+ # Cleanup
+diff --git a/testsuite/wget/wget-post b/testsuite/wget/wget-post
+index a9bcdc8fa..8339e8c5c 100755
+--- a/testsuite/wget/wget-post
++++ b/testsuite/wget/wget-post
+@@ -81,6 +81,17 @@ post --post-file file $url
+ test -e open || die "FAIL: wget closed the connection for writing"
+ rm open
+ 
++cat file | post --post-file - $url $url
++cmp -s file body1 || die "FAIL: POST data from a pipe"
++cmp -s file body2 || die "FAIL: POST data from a pipe for the second URL"
++post --post-file - $url $url <file
++cmp -s file body1 || die "FAIL: POST data from stdin"
++cmp -s file body2 || die "FAIL: POST data from stdin for the second URL"
++mkfifo fifo
++cat file >fifo &
++post --post-file fifo $url
++cmp -s file body1 || die "FAIL: POST data from a FIFO"
++
+ post --post-data 'a=1&b=2' $url $url
+ test "`cat body2`" = 'a=1&b=2' || die "FAIL: POST data for the second URL"
+ 

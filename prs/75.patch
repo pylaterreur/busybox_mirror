@@ -1,0 +1,102 @@
+From 7f5604a2b7f8083df9ac3ff86479db0a144951c6 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Uwe=20Kleine-K=C3=B6nig?= <u.kleine-koenig@pengutronix.de>
+Date: Sat, 23 Mar 2024 18:04:29 +0100
+Subject: [PATCH 1/2] tc: Fix compilation with Linux v6.8-rc1
+
+Linux v6.8-rc1 removed the definitions related to CBQ making tc fail to
+build. Add some #ifdefs to handle this missing support.
+
+Link: https://lists.busybox.net/pipermail/busybox/2024-March/090678.html
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ networking/tc.c | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/networking/tc.c b/networking/tc.c
+index 3a79fd2d9..d08fd1359 100644
+--- a/networking/tc.c
++++ b/networking/tc.c
+@@ -231,6 +231,13 @@ static int cbq_parse_opt(int argc, char **argv, struct nlmsghdr *n)
+ 	return 0;
+ }
+ #endif
++
++#ifndef TCA_CBQ_MAX
++/*
++ * Linux v6.8-rc1~131^2~60^2^2 removed the uapi definitions for CBQ.
++ * See https://git.kernel.org/linus/33241dca48626
++ */
++#else
+ static int cbq_print_opt(struct rtattr *opt)
+ {
+ 	struct rtattr *tb[TCA_CBQ_MAX+1];
+@@ -322,6 +329,7 @@ static int cbq_print_opt(struct rtattr *opt)
+  done:
+ 	return 0;
+ }
++#endif
+ 
+ static FAST_FUNC int print_qdisc(
+ 		const struct sockaddr_nl *who UNUSED_PARAM,
+@@ -372,8 +380,10 @@ static FAST_FUNC int print_qdisc(
+ 		int qqq = index_in_strings(_q_, name);
+ 		if (qqq == 0) { /* pfifo_fast aka prio */
+ 			prio_print_opt(tb[TCA_OPTIONS]);
++#ifdef TCA_CBQ_MAX
+ 		} else if (qqq == 1) { /* class based queuing */
+ 			cbq_print_opt(tb[TCA_OPTIONS]);
++#endif
+ 		} else {
+ 			/* don't know how to print options for this qdisc */
+ 			printf("(options for %s)", name);
+@@ -442,9 +452,11 @@ static FAST_FUNC int print_class(
+ 		int qqq = index_in_strings(_q_, name);
+ 		if (qqq == 0) { /* pfifo_fast aka prio */
+ 			/* nothing. */ /*prio_print_opt(tb[TCA_OPTIONS]);*/
++#ifdef TCA_CBQ_MAX
+ 		} else if (qqq == 1) { /* class based queuing */
+ 			/* cbq_print_copt() is identical to cbq_print_opt(). */
+ 			cbq_print_opt(tb[TCA_OPTIONS]);
++#endif
+ 		} else {
+ 			/* don't know how to print options for this class */
+ 			printf("(options for %s)", name);
+
+From 56603b7f87d7c4193c22f75815f69ef16ca8b9d6 Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Sun, 27 Dec 2026 15:33:03 +0000
+Subject: [PATCH 2/2] tc: build print_rate() only with CBQ
+
+Only cbq_print_opt() calls print_rate(). With Linux v6.8+ headers,
+cbq_print_opt() is no longer built, and gcc and clang warn:
+
+  networking/tc.c:179:13: warning: 'print_rate' defined but not used [-Wunused-function]
+
+Put print_rate() under the same #ifdef.
+
+Assisted-by: Claude Code (Claude Opus 5.5)
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ networking/tc.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/networking/tc.c b/networking/tc.c
+index d08fd1359..67e317fba 100644
+--- a/networking/tc.c
++++ b/networking/tc.c
+@@ -176,6 +176,7 @@ static int get_tc_classid(uint32_t *h, const char *str)
+ 	return 0;
+ }
+ 
++#ifdef TCA_CBQ_MAX /* only cbq_print_opt() uses it */
+ static void print_rate(char *buf, int len, uint32_t rate)
+ {
+ 	double tmp = (double)rate*8;
+@@ -196,6 +197,7 @@ static void print_rate(char *buf, int len, uint32_t rate)
+ 			snprintf(buf, len, "%.0fbit",  tmp);
+ 	}
+ }
++#endif
+ 
+ #if 0
+ /* This is "pfifo_fast".  */

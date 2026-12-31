@@ -1,0 +1,118 @@
+From 8d240d755cb3aecc85111c61d73c38d01b18e9a9 Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Thu, 31 Dec 2026 05:22:45 +0000
+Subject: [PATCH 1/2] telnet: go on with stdin after its buffer was full
+
+Since commit 65a017f1b, read_from_stdin() stops the polling of stdin
+when the buffer is full, but write_to_net() did not start it again when
+it had made space: the rest of stdin was never read, and telnet hung.
+
+function                                             old     new   delta
+write_to_net                                         682     703     +21
+------------------------------------------------------------------------------
+(add/remove: 0/0 grow/shrink: 1/0 up/down: 21/0)               Total: 21 bytes
+
+Assisted-by: Claude Code (Claude Opus 5.6)
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ networking/telnet.c                       |  2 ++
+ testsuite/telnet/telnet-full-stdin-buffer | 15 +++++++++++++++
+ 2 files changed, 17 insertions(+)
+ create mode 100755 testsuite/telnet/telnet-full-stdin-buffer
+
+diff --git a/networking/telnet.c b/networking/telnet.c
+index c073c1d0d..f6da491e7 100644
+--- a/networking/telnet.c
++++ b/networking/telnet.c
+@@ -677,6 +677,8 @@ static int write_to_net(void *this UNUSED_PARAM)
+ 		iobuf->rdidx = 0;
+ 		iobuf->wridx = 0;
+ 	}
++	if (CONN->f21.read_fd >= 0)
++		ioloop_want_read21(CONN, 1); // have space to read into
+ 	update_write2net_polling();
+ 	return 0; // (ioloop only checks for < 0: "conn is gone")
+ }
+diff --git a/testsuite/telnet/telnet-full-stdin-buffer b/testsuite/telnet/telnet-full-stdin-buffer
+new file mode 100755
+index 000000000..c9934a12f
+--- /dev/null
++++ b/testsuite/telnet/telnet-full-stdin-buffer
+@@ -0,0 +1,15 @@
++# FEATURE: CONFIG_FEATURE_UNIX_LOCAL CONFIG_TCPSVD CONFIG_TIMEOUT
++
++# The server does not read until telnet's buffer for stdin is full.
++# telnet must go on with stdin after that.
++
++cat >server <<'EOF'
++sleep 1
++cat >received
++EOF
++seq 1000000 | tr '\n' ' ' >input
++busybox tcpsvd local:socket 0 sh ./server &
++trap "kill $!" EXIT
++sleep 0.3
++busybox timeout 20 busybox telnet local:socket <input
++cmp input received
+
+From 6dd30c2e94f34274637dcc28908f26b070ce7db0 Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Thu, 31 Dec 2026 06:33:35 +0000
+Subject: [PATCH 2/2] telnet: fix the refusal of options while the buffer for
+ stdin is full
+
+To make space for "IAC DONT x", ensure_free_bytes() then sends some of the
+data. A line left over in commit 81d90f7fe made it send up to the end of
+the ring buffer, not of the data: the server got up to 3 bytes twice, and
+the refusal lacked as many at its start.
+
+function                                             old     new   delta
+static.ensure_free_bytes                             225     236     +11
+------------------------------------------------------------------------------
+(add/remove: 0/0 grow/shrink: 1/0 up/down: 11/0)               Total: 11 bytes
+
+Assisted-by: Claude Code (Claude Opus 5.6)
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ networking/telnet.c                           |  1 -
+ ...elnet-refuse-option-with-full-stdin-buffer | 19 +++++++++++++++++++
+ 2 files changed, 19 insertions(+), 1 deletion(-)
+ create mode 100755 testsuite/telnet/telnet-refuse-option-with-full-stdin-buffer
+
+diff --git a/networking/telnet.c b/networking/telnet.c
+index f6da491e7..56bc81121 100644
+--- a/networking/telnet.c
++++ b/networking/telnet.c
+@@ -335,7 +335,6 @@ static void ensure_free_bytes(int n)
+ 		int count;
+  again:
+ 		count = MIN(BUFSIZE - iobuf->wridx, iobuf->size);
+-		count = BUFSIZE - iobuf->wridx;
+ 		count = safe_write(netfd, BUF_TTY2NET + iobuf->wridx, count);
+ 		if (count < 0) {
+ 			if (errno == EAGAIN) {
+diff --git a/testsuite/telnet/telnet-refuse-option-with-full-stdin-buffer b/testsuite/telnet/telnet-refuse-option-with-full-stdin-buffer
+new file mode 100755
+index 000000000..982fa1576
+--- /dev/null
++++ b/testsuite/telnet/telnet-refuse-option-with-full-stdin-buffer
+@@ -0,0 +1,19 @@
++# FEATURE: CONFIG_FEATURE_UNIX_LOCAL CONFIG_TCPSVD CONFIG_TIMEOUT
++
++# The server does not read until telnet's buffer for stdin is full, then
++# it offers an option. The refusal must not damage the data from stdin.
++
++cat >server <<'EOF'
++sleep 1
++printf '\377\373d' # IAC WILL 100
++sleep 1
++cat >received
++EOF
++seq 1000000 | tr '\n' ' ' >input
++busybox tcpsvd local:socket 0 sh ./server &
++trap "kill $!" EXIT
++sleep 0.3
++busybox timeout 20 busybox telnet local:socket <input
++tr -d '\377\376d' <received | cmp - input
++tr -dc '\377\376d' <received >reply
++printf '\377\376d' | cmp - reply # IAC DONT 100

@@ -1,0 +1,44 @@
+From bdad0030e4481424308eef5e2fbaeee1a508894e Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Sun, 27 Dec 2026 12:23:42 +0000
+Subject: [PATCH] xz: fix XZ_DYNALLOC to avoid useless memory reallocations
+
+This is XZ Embedded commit 40d291b609 (2019), which is also in Linux
+since 5.5:
+
+    s->dict.allocated was initialized to 0 but never set after
+    a successful allocation, thus the code always thought that
+    the dictionary buffer has to be reallocated.
+
+unpack_xz_stream() uses XZ_DYNALLOC, so unxz, xzcat and tar -J freed
+and allocated the dictionary again for each block of a .xz file. xz -T
+writes a block per three dictionary sizes of data. With a 310 MiB file
+of 13 blocks (xz -6 -T4, 8 MiB dictionary), "unxz -c" took 26744 minor
+page faults before and 2156 after (the same data as a single block:
+2156), and its system time went from 0.06 s to 0.02 s; on musl, 26680
+and 2089 faults, 0.11 s and 0.07 s (medians of 7 runs). The output is
+unchanged.
+
+function                                             old     new   delta
+dec_main                                            1659    1664      +5
+------------------------------------------------------------------------------
+(add/remove: 0/0 grow/shrink: 1/0 up/down: 5/0)                 Total: 5 bytes
+
+Assisted-by: Claude Code (Claude Opus 5.5)
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ archival/libarchive/unxz/xz_dec_lzma2.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/archival/libarchive/unxz/xz_dec_lzma2.c b/archival/libarchive/unxz/xz_dec_lzma2.c
+index bca41e705..6e27d3701 100644
+--- a/archival/libarchive/unxz/xz_dec_lzma2.c
++++ b/archival/libarchive/unxz/xz_dec_lzma2.c
+@@ -1142,6 +1142,7 @@ XZ_EXTERN enum xz_ret XZ_FUNC xz_dec_lzma2_reset(
+ 
+ 		if (DEC_IS_DYNALLOC(s->dict.mode)) {
+ 			if (s->dict.allocated < s->dict.size) {
++				s->dict.allocated = s->dict.size;
+ 				vfree(s->dict.buf);
+ 				s->dict.buf = vmalloc(s->dict.size);
+ 				if (s->dict.buf == NULL) {

@@ -1,0 +1,85 @@
+From 17d4de74aceb009f83625c1d7bf058dc6c4c3181 Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Thu, 31 Dec 2026 09:50:50 +0000
+Subject: [PATCH] tls: do not take an empty record for the end of the
+ connection
+
+A record with application data may be empty (RFC 5246 6.2.1). The copy
+loop took its length, 0, for an EOF, so ssl_client, wget and ssl_server
+lost all data after such a record. They exited with 0, except for wget
+when it knew the length of the file.
+
+tls_xread_record() returns TLS_EOF, which is negative, at the end of the
+connection, so only a negative number ends the loop now.
+
+The openssl program can't send an empty record, so the test is a unit
+test.
+
+The code size does not change.
+
+Assisted-by: Claude Code (Claude Opus 5.6)
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ networking/tls.c | 42 +++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 41 insertions(+), 1 deletion(-)
+
+diff --git a/networking/tls.c b/networking/tls.c
+index 7e09f3957..652256a0d 100644
+--- a/networking/tls.c
++++ b/networking/tls.c
+@@ -2640,7 +2640,7 @@ void FAST_FUNC tls_run_copy_loop(tls_state_t *tls, unsigned flags)
+ 			dbg("NETWORK HAS DATA");
+  read_record:
+ 			nread = tls_xread_record(tls, "encrypted data");
+-			if (nread < 1) {
++			if (nread < 0) {
+ 				/* TLS protocol has no real concept of one-sided shutdowns:
+ 				 * if we get "TLS EOF" from the peer, writes will fail too
+ 				 */
+@@ -2662,6 +2662,46 @@ void FAST_FUNC tls_run_copy_loop(tls_state_t *tls, unsigned flags)
+ 	}
+ }
+ 
++#if ENABLE_UNIT_TEST
++
++BBUNIT_DEFINE_TEST(tls_empty_record)
++{
++	/* In the clear, as before ChangeCipherSpec */
++	static const uint8_t records[] ALIGN1 = {
++		RECORD_TYPE_APPLICATION_DATA, TLS_MAJ, TLS_MIN, 0, 0,
++		RECORD_TYPE_APPLICATION_DATA, TLS_MAJ, TLS_MIN, 0, 2, 'O', 'K',
++	};
++	tls_state_t *tls = new_tls_state();
++	struct fd_pair net, out;
++	int old_stdout, len;
++	char buf[8];
++
++	xpiped_pair(net);
++	xpiped_pair(out);
++	xwrite(net.wr, records, sizeof(records));
++	close(net.wr);
++	tls->ifd = net.rd;
++
++	xmove_fd(xopen(bb_dev_null, O_RDONLY), STDIN_FILENO);
++	old_stdout = dup(STDOUT_FILENO);
++	xmove_fd(out.wr, STDOUT_FILENO);
++	tls_run_copy_loop(tls, 0);
++	xmove_fd(old_stdout, STDOUT_FILENO);
++
++	len = read(out.rd, buf, sizeof(buf));
++	BBUNIT_ASSERT_EQ(2, len);
++	BBUNIT_ASSERT_EQ(0, memcmp(buf, "OK", 2));
++
++	BBUNIT_ENDTEST;
++
++	close(out.rd);
++	close(net.rd);
++	free(tls->inbuf);
++	free(tls);
++}
++
++#endif /* ENABLE_UNIT_TEST */
++
+ #if TLS_SERVER
+ 
+ // Server-side code

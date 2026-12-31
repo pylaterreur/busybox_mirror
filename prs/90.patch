@@ -1,0 +1,146 @@
+From 4c40d9ecd76556597dc9bdfa183d724b5f946fe1 Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Sun, 27 Dec 2026 22:30:46 +0000
+Subject: [PATCH] rpm: create the hard links and symlinks which
+ data_extract_all() delays
+
+Since 1.29 (a84db18fc and 8c24af9dc), data_extract_all() does not
+create hard links, and symlinks to an absolute name or to a name with
+"..", right away: it puts them on archive_handle->link_placeholders,
+and the applet creates them with create_links_from_list() once the
+other files are extracted. tar, cpio and unzip do so, rpm does not:
+rpm -i leaves these links out, and of a set of hard links it creates
+only the file which has the data in the payload. Call
+create_links_from_list() after the payload.
+
+rpm -i replaces the files which exist (ARCHIVE_REPLACE_VIA_RENAME:
+"try rpm -i foo.src.rpm few times in a row"), but not symlinks: a
+second rpm -i of a package with a symlink failed with "can't create
+symlink ...: File exists", and now that they are created, one with
+hard links would too. With ARCHIVE_REPLACE_VIA_RENAME, let
+data_extract_all() remove what exists before it creates anything but
+a regular file, as ARCHIVE_UNLINK_OLD does: only regular files are
+written to a temporary name and renamed.
+
+The new testsuite/rpm.tests builds an rpm with a hard link and
+symlinks to a relative name, to a name with ".." and to an absolute
+name, and installs it, then installs it twice.
+
+function                                             old     new   delta
+data_extract_all                                    1088    1116     +28
+rpm_main                                            1240    1250     +10
+------------------------------------------------------------------------------
+(add/remove: 0/0 grow/shrink: 2/0 up/down: 38/0)               Total: 38 bytes
+
+Assisted-by: Claude Code (Claude Opus 5.5)
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ archival/libarchive/data_extract_all.c |  8 +++-
+ archival/rpm.c                         |  1 +
+ testsuite/rpm.tests                    | 66 ++++++++++++++++++++++++++
+ 3 files changed, 74 insertions(+), 1 deletion(-)
+ create mode 100755 testsuite/rpm.tests
+
+diff --git a/archival/libarchive/data_extract_all.c b/archival/libarchive/data_extract_all.c
+index 3e8792b15..f70aab0b8 100644
+--- a/archival/libarchive/data_extract_all.c
++++ b/archival/libarchive/data_extract_all.c
+@@ -87,7 +87,13 @@ void FAST_FUNC data_extract_all(archive_handle_t *archive_handle)
+ 		}
+ 	}
+ 
+-	if (archive_handle->ah_flags & ARCHIVE_UNLINK_OLD) {
++	if ((archive_handle->ah_flags & ARCHIVE_UNLINK_OLD)
++#ifdef ARCHIVE_REPLACE_VIA_RENAME
++	/* only regular files are written to a temporary name and renamed */
++	 || ((archive_handle->ah_flags & ARCHIVE_REPLACE_VIA_RENAME)
++	    && (hard_link || !S_ISREG(file_header->mode)))
++#endif
++	) {
+ 		/* Remove the entry if it exists */
+ 		if (!S_ISDIR(file_header->mode)) {
+ 			if (hard_link) {
+diff --git a/archival/rpm.c b/archival/rpm.c
+index e282c5f9f..0a70a5be1 100644
+--- a/archival/rpm.c
++++ b/archival/rpm.c
+@@ -373,6 +373,7 @@ static void extract_cpio(int fd, const char *source_rpm)
+ 	setup_unzip_on_fd(archive_handle->src_fd, /*die_if_not_compressed:*/ 1);
+ 	while (get_header_cpio(archive_handle) == EXIT_SUCCESS)
+ 		continue;
++	create_links_from_list(archive_handle->link_placeholders);
+ }
+ 
+ //usage:#define rpm_trivial_usage
+diff --git a/testsuite/rpm.tests b/testsuite/rpm.tests
+new file mode 100755
+index 000000000..0c9c34fec
+--- /dev/null
++++ b/testsuite/rpm.tests
+@@ -0,0 +1,66 @@
++#!/bin/sh
++# Licensed under GPLv2, see file LICENSE in this source tree.
++
++. ./testing.sh
++
++# testing "test name" "command" "expected result" "file input" "stdin"
++
++# An rpm with the files given as arguments: a lead, empty signature and
++# main headers, and a gzipped newc cpio payload. Without a SOURCERPM tag,
++# as a source package, it is installed into the current directory.
++mkrpm() {
++	printf '\355\253\356\333'; dd if=/dev/zero bs=92 count=1 2>/dev/null
++	printf '\216\255\350\001'; dd if=/dev/zero bs=12 count=1 2>/dev/null
++	printf '\216\255\350\001'; dd if=/dev/zero bs=12 count=1 2>/dev/null
++	find "$@" | cpio -o -H newc 2>/dev/null | gzip
++}
++
++# t.rpm with a hard link, and symlinks to a relative name, to a name
++# with ".." and to an absolute name. The hard link and the last two are
++# created after all files are extracted.
++mklinks() {
++	mkdir d && echo x >d/f && ln d/f d/hard &&
++	ln -s f d/rel && ln -s ../d/f d/up && ln -s /nowhere d/abs &&
++	mkrpm d >t.rpm && rm -r d
++}
++showlinks() {
++	for f in rel up abs; do readlink d/$f; done
++	test d/hard -ef d/f && echo hard link
++}
++
++rm -rf rpm.testdir 2>/dev/null
++mkdir rpm.testdir && cd rpm.testdir || exit 1
++
++optional FEATURE_CPIO_O GZIP FEATURE_SEAMLESS_GZ
++testing "rpm -i creates symlinks and hard links" '\
++mklinks
++rpm -i t.rpm; echo $?
++showlinks
++rm -r d t.rpm
++' "\
++0
++f
++../d/f
++/nowhere
++hard link
++" \
++"" ""
++
++testing "rpm -i replaces symlinks and hard links" '\
++mklinks
++rpm -i t.rpm && rpm -i t.rpm; echo $?
++showlinks
++rm -r d t.rpm
++' "\
++0
++f
++../d/f
++/nowhere
++hard link
++" \
++"" ""
++SKIP=
++
++cd .. || exit 1; rm -rf rpm.testdir 2>/dev/null
++
++exit $FAILCOUNT

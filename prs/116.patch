@@ -1,0 +1,401 @@
+From 3742cf2b1b04c9498c5b8a4121d9fba4813579ba Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Thu, 31 Dec 2026 10:37:11 +0000
+Subject: [PATCH 1/3] uhttpd: don't lose CGI output over HTTPS if the client is
+ slow
+
+cgi_send_to_net() went on reading the CGI's output while the socket was
+full. tls_write() queued it all in memory, and on EOF, the connection
+was closed and the queue was dropped: of 20 MB of output, a client which
+waited for a second before it read got only 278 KB.
+
+This came with commit 5543d5230. Before it, at most the last 8 KB were
+lost.
+
+Don't read more until the queue is empty: "xbuf[] is full" does that.
+
+Also, look at out_queue_buffered, not at out_queue_size, to see if there
+is something to send. The latter is never set back to 0: once the socket
+was full, uhttpd used 100% of a CPU until the CGI ended.
+
+function                                             old     new   delta
+cgi_send_to_net                                      223     236     +13
+------------------------------------------------------------------------------
+(add/remove: 0/0 grow/shrink: 1/0 up/down: 13/0)               Total: 13 bytes
+
+Assisted-by: Claude Code (Claude Opus 5.6)
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ networking/uhttpd.c                         |  10 +-
+ testsuite/uhttpd/uhttpd-tls-cgi-slow-client | 139 ++++++++++++++++++++
+ 2 files changed, 146 insertions(+), 3 deletions(-)
+ create mode 100755 testsuite/uhttpd/uhttpd-tls-cgi-slow-client
+
+diff --git a/networking/uhttpd.c b/networking/uhttpd.c
+index 18c087272..c7f51310c 100644
+--- a/networking/uhttpd.c
++++ b/networking/uhttpd.c
+@@ -860,7 +860,7 @@ static int cgi_set_polling_return_0(http_conn_t *c)
+ 	ioloop_want_write21(c, c->xsent < c->xlen
+ #if ENABLE_FEATURE_UHTTPD_HTTPS
+ 		// TLS: not-yet-flushed records count as "unsent" too
+-		|| (c->tls && c->tls->out_queue_size != 0)
++		|| (c->tls && c->tls->out_queue_buffered != 0)
+ #endif
+ 	);
+ 	return 0;
+@@ -993,10 +993,14 @@ static int cgi_send_to_net(http_conn_t *c)
+ 			goto abort;
+ 		refresh_conn_close_deadline(c);
+ 		c->response_sent += n;
++		if (r == TLS_WANT_WRITE) {
++			// "Buffer is full": do not read more from the CGI
++			// until the socket takes the queued records
++			c->xsent = c->xlen = XBUF_SIZE;
++			goto wait;
++		}
+ 		// One chunk fully sent (head + block/body): restart counters
+ 		c->xsent = c->xlen = 0;
+-		if (r == TLS_WANT_WRITE)
+-			goto wait;
+ 		goto check_cgi_stdout;
+ 	}
+ #endif
+diff --git a/testsuite/uhttpd/uhttpd-tls-cgi-slow-client b/testsuite/uhttpd/uhttpd-tls-cgi-slow-client
+new file mode 100755
+index 000000000..c2fc657e0
+--- /dev/null
++++ b/testsuite/uhttpd/uhttpd-tls-cgi-slow-client
+@@ -0,0 +1,139 @@
++#!/bin/sh
++# FEATURE: CONFIG_FEATURE_UHTTPD_HTTPS CONFIG_FEATURE_UNIX_LOCAL CONFIG_WGET CONFIG_FEATURE_WGET_HTTPS CONFIG_FEATURE_WGET_LONG_OPTIONS
++
++# HTTPS: CGI output which the client does not read fast enough.
++
++# If run by "runtest uhttpd", the script is run in .tmpdir.APPLET/
++# The output (stdout+err) goes to .tmpdir.APPLET/TESTNAME.stdout.txt
++# Under "runtest uhttpd", "set -e" is active, let's set it unconditionally:
++set -e
++
++CERT="\
++-----BEGIN PRIVATE KEY-----
++MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC938kfZsnl/eFj
++a1exHDxAnckq7587fI+KRdnrbvrRn1Z7yfVz2xE2AndgnHDdGur8qX+Gda39Gq2Q
++DbGVsTKGQVsaLKKTf4D8mRfoM3nHRFl9izgMA+9gWStLLnLrDVD6tFZHGonpFuGl
++oWJk11ZmqxTMoaCRcrUObJ3fjaxwVIptp5PMtd4kAR9wbm6qpJGwYyfhluKuuWy4
++WIi+CyeYMiDE+TB7ggtjnKrsSAYD8zbv1mo74ACwBlwz8MDNCBRniVPf6FOXCMAq
++meyFr8HnoBRa1if81ABF82OSPFsukEHI+43t55z5KZ8tqDs/xOW+M4BUTLVYJxvf
++FkYBUuDfAgMBAAECggEADpsz/BPqrSQiHgVIain7YpcgvgpP7AIRgrgL4wYXCmAh
++BYXMOXzdLpPy/f4a2o9zCzu4wS21VDakqmO7SQIoGlbVvMY5PXJ+CDB4u9aV5CPY
++ZIV8qsP0uqsxXue0VGuiUp7j0jVy7Xjio9yt1ocQMPaxM2qtkPLLhdAKNwPNg5iD
++ByU5BONiq4auI/WSGaKBX3v86Tl1Zr6T3ieEJPg6GeGO9XRRDRMjzXU+vSyX77jN
++U/fYDWRvfAOQw3hjfalvGG9f+LPz9J0fRpa+/VBuDTDiXzfRv3tFJAPSpKJb9vV0
++CIDRIfdZai5GBmJmai4sLckA3wtG0LylIONUZl8iJQKBgQD+VmSPIEHXduCl6M/C
++FrQK9q3Odclbzy3lmiyXhl4h3sXeetOkZSlLswxbaEvQzPm2S3gkY10eHstcVAsL
++KZs0yp8kchAVu2OSflONjKtepCbQaa37nbxYDK0SP/2QwBh/Qx+2ICMUXVUqFJts
++6Uha46mx/8DNBsasaT3pR+Ng3QKBgQC/HYUsoXbq4Sg1wjugqO5eJ2WoXvZlrdv7
++DxIoL5vOCkeUX1utRs4argw5wtUG0AJPX4d6hDgyMMyrRpbTuNuOwTkTELh/O2Jc
++BeXcxgOiBQt0ICsLRiJDfXJcKifO9cV6EGpllqYFkrsiRSEtq6M+J6Lh9ClNflFV
++6sPOw0Ju6wKBgQCyol8yn4dfHCGgpan2Ohfuc1+T2Oq6TwN/dg/HxRosU9lJ757i
++oiKlBnaxZMmLN8xTmyIg/KEUXLCcgnLXPjvCkmXAJVTizqCa7Zslmh1q9YRFcVQ/
++m4QDm7ObU9J2blVGXRDSzDOXRA5i5eJcVmT5YVl4qZby6cV0pt5TEKjFCQKBgF0q
+++fpI+J0GiMC0YLcww4u47xEGwl3NRPl+Xl6i3vSyBDUry5iMdPuCr8kU1x8MFqQ1
++MOmkPXUSXyR8NBkg/D/6qGVH+HlmLMwpv+ZBzhGVHgFNkU5csWVvaWnOzztQiyW3
++jPbbWzJKVtodE1CdZOZvEjPPALebhfE5kp1giSljAoGBAMElKxN8CSUOSYkV6/Lj
++umAx6dy/nHD5MdIgUy9E/wBdT0QZ6onKphhBCcsU9iGCoYKrfUaLBH2FBzBsmIbI
++WDE7BaLwm/B9LaZaK7me3XBVIZOYak/fEQ98UuOFExhtI7G+4X3Cd9LomrL9jWqX
++jJeUPOoHEJkDEDOx6ASqwbLu
++-----END PRIVATE KEY-----
++-----BEGIN CERTIFICATE-----
++MIIDIjCCAgqgAwIBAgIUL0vwKeFriBfGl7/g9CUYqbaLhr8wDQYJKoZIhvcNAQEL
++BQAwMDEaMBgGA1UECgwRQnVzeUJveCBUZXN0c3VpdGUxEjAQBgNVBAMMCWxvY2Fs
++aG9zdDAgFw0yNjEyMTkyMzU5MTRaGA8yMDU0MDUwNTIzNTkxNFowMDEaMBgGA1UE
++CgwRQnVzeUJveCBUZXN0c3VpdGUxEjAQBgNVBAMMCWxvY2FsaG9zdDCCASIwDQYJ
++KoZIhvcNAQEBBQADggEPADCCAQoCggEBAL3fyR9myeX94WNrV7EcPECdySrvnzt8
++j4pF2etu+tGfVnvJ9XPbETYCd2CccN0a6vypf4Z1rf0arZANsZWxMoZBWxosopN/
++gPyZF+gzecdEWX2LOAwD72BZK0sucusNUPq0VkcaiekW4aWhYmTXVmarFMyhoJFy
++tQ5snd+NrHBUim2nk8y13iQBH3BubqqkkbBjJ+GW4q65bLhYiL4LJ5gyIMT5MHuC
++C2OcquxIBgPzNu/WajvgALAGXDPwwM0IFGeJU9/oU5cIwCqZ7IWvweegFFrWJ/zU
++AEXzY5I8Wy6QQcj7je3nnPkpny2oOz/E5b4zgFRMtVgnG98WRgFS4N8CAwEAAaMy
++MDAwHQYDVR0OBBYEFJLC+M4F+8b/1bKRdvArpE4lQJGDMA8GA1UdEwEB/wQFMAMB
++Af8wDQYJKoZIhvcNAQELBQADggEBADo8eV9SiIdNER4WL50IX3CeUbyTb8ViO9bM
++FyPkOm/f3yqSYI1OYxn7shke2KELqPaIyybPKJwWLy+i/d0GWbNJG9FlFC/t+0wP
++O/k/sLjAFzhCZqSjOw4XXzbt2hl4z1rLG2PRrWWWogqufo7vY3dFzzzu8x6VsFfP
++4a/i3BdgGOtdhWco8n1JI0cJNdQvFgcpx3RckdqTyUzjKawkKHPfOK0kU98Sewnw
++kVIaikH06euTrXkeWruGB1CltuYrOqQbOkWvfEek7Gqji9EZy1njuhGVc+tu5MMS
++b9/Vak8OpzvATnS6Umyi+APmDXNJBxcKK8hCb21nlnO+Mz/ePjs=
++-----END CERTIFICATE-----"
++
++die() { printf '%s\n' "${0##*/}: $*" >&2; exit 1; }
++
++# If run as "sh [-x] testsuite/APPLET/THIS_TEST", use busybox from cwd:
++if test -x ./busybox; then
++	bb="$PWD/busybox"
++else
++	bb=`command -v busybox` || die "No busybox"
++	echo "Testing this busybox binary: $bb"
++fi
++"$bb" uhttpd --help >/dev/null || die "No uhttpd applet"
++"$bb" wget --help >/dev/null || die "No wget applet"
++
++# Prep
++# Per-script test dir: tests can run in parallel
++testdir="${0##*/}.testdir"
++rm -rf "$testdir"
++# We want pidof/killall to see our processes not all named "busybox",
++# for this to work, they need to be started under their names, not via "busybox APPLET"
++mkdir -p "$testdir/bin"
++cd "$testdir"
++ln -s -- "$bb" bin/busybox
++ln -s -- "$bb" bin/uhttpd
++ln -s -- "$bb" bin/wget
++ln -s -- "$bb" bin/ssl_client # wget runs it on NOMMU
++export PATH="$PWD/bin:$PATH"
++# If wget finds the openssl program, it uses that instead of our TLS code,
++# and openssl can't connect to local:SOCKET
++wget() { PATH="$PWD/bin" "$PWD/bin/wget" "$@"; }
++
++# Startup
++mkdir http
++echo "$CERT" >test.pem
++#strace -tt -s99 -ff -o ustrace.log -D \
++uhttpd -f -v -h http -s local:uhttpd_https.socket -C test.pem >uhttpd.log 2>&1 &
++UHPID=$!
++trap 'kill $UHPID 2>/dev/null' EXIT
++sleep 0.2
++
++# Tests
++mkdir -p http/cgi-bin
++cat >http/cgi-bin/large.cgi <<'EOF'
++#!/bin/sh
++printf 'Content-Type: text/plain\r\n\r\n'
++seq 0 199999
++echo >../../all_written
++test "$QUERY_STRING" || exit 0
++# Show the CPU time which uhttpd uses while it has nothing to do
++ticks() { read -r s </proc/$PPID/stat; set -- ${s##*) }; echo $((${12} + ${13})); }
++sleep 1
++t=`ticks`
++sleep 1
++echo ticks:$((`ticks` - t))
++EOF
++chmod +x http/cgi-bin/large.cgi
++seq 0 199999 >large.txt # 1288890 byte file
++
++url=https://local:uhttpd_https.socket/cgi-bin/large.cgi
++# Reads nothing for a second: the sockets and pipes are full then
++slow_reader() {
++	sleep 1
++	test ! -e all_written || echo "FAIL: uhttpd stores all CGI output"
++	cat >RESPONSE.log
++}
++wget -q -O - $url | slow_reader >slow.log
++cmp large.txt RESPONSE.log || die "FAIL: CGI output is damaged"
++test ! -s slow.log || die "`cat slow.log`"
++
++rm -f all_written
++wget -q -O - $url?ticks | slow_reader
++t=`sed -n 's/^ticks://p' RESPONSE.log`
++test "$t" -lt 20 || die "FAIL: uhttpd used $t ticks of CPU time while it waited for the CGI"
++echo "PASS: ${0##*/}"
++
++# Cleanup
++kill "$UHPID"
++wait
++trap - EXIT
++u=`pidof uhttpd` || true # for set -e
++test "$u" && echo "uhttpd process(es) still exist? pids: $u"
++true
+
+From eb2fcf7fe41994ff8bcc0d7c223a68a0e960145a Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Thu, 31 Dec 2026 10:41:21 +0000
+Subject: [PATCH 2/3] uhttpd: don't busy loop while a CGI prints its headers
+
+The headers are sent when they are complete. But as soon as the CGI had
+printed a part of them, uhttpd polled the socket for writing. It is
+nearly always writable, so uhttpd used 100% of a CPU until the CGI
+printed the rest.
+
+function                                             old     new   delta
+static.cgi_set_polling_return_0                      160     168      +8
+------------------------------------------------------------------------------
+(add/remove: 0/0 grow/shrink: 1/0 up/down: 8/0)                 Total: 8 bytes
+
+Assisted-by: Claude Code (Claude Opus 5.6)
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ networking/uhttpd.c                      |  4 +-
+ testsuite/uhttpd/uhttpd-cgi-slow-headers | 72 ++++++++++++++++++++++++
+ 2 files changed, 75 insertions(+), 1 deletion(-)
+ create mode 100755 testsuite/uhttpd/uhttpd-cgi-slow-headers
+
+diff --git a/networking/uhttpd.c b/networking/uhttpd.c
+index c7f51310c..97bf5f3f3 100644
+--- a/networking/uhttpd.c
++++ b/networking/uhttpd.c
+@@ -857,11 +857,13 @@ static int cgi_set_polling_return_0(http_conn_t *c)
+ 	 * all the way to the CGI) */
+ 	ioloop_want_read21(c, c->f21.read_fd >= 0
+ 			&& c->xlen < XBUF_SIZE);
+-	ioloop_want_write21(c, c->xsent < c->xlen
++	ioloop_want_write21(c, c->state == CS_CGI_SEND // CS_CGI_HDRS: nothing to send yet
++		&& (c->xsent < c->xlen
+ #if ENABLE_FEATURE_UHTTPD_HTTPS
+ 		// TLS: not-yet-flushed records count as "unsent" too
+ 		|| (c->tls && c->tls->out_queue_buffered != 0)
+ #endif
++		)
+ 	);
+ 	return 0;
+ }
+diff --git a/testsuite/uhttpd/uhttpd-cgi-slow-headers b/testsuite/uhttpd/uhttpd-cgi-slow-headers
+new file mode 100755
+index 000000000..b7103dddd
+--- /dev/null
++++ b/testsuite/uhttpd/uhttpd-cgi-slow-headers
+@@ -0,0 +1,72 @@
++#!/bin/sh
++# FEATURE: CONFIG_FEATURE_UNIX_LOCAL CONFIG_NC CONFIG_NC_EXTRA
++
++# If run by "runtest uhttpd", the script is run in .tmpdir.APPLET/
++# The output (stdout+err) goes to .tmpdir.APPLET/TESTNAME.stdout.txt
++# Under "runtest uhttpd", "set -e" is active, let's set it unconditionally:
++set -e
++
++die() { printf '%s\n' "${0##*/}: $*" >&2; exit 1; }
++
++# If run as "sh [-x] testsuite/APPLET/THIS_TEST", use busybox from cwd:
++if test -x ./busybox; then
++	bb="$PWD/busybox"
++else
++	bb=`command -v busybox` || die "No busybox"
++	echo "Testing this busybox binary: $bb"
++fi
++"$bb" uhttpd --help >/dev/null || die "No uhttpd applet"
++"$bb" nc --help >/dev/null || die "No nc applet"
++
++# Prep
++# Per-script test dir: tests can run in parallel
++testdir="${0##*/}.testdir"
++rm -rf "$testdir"
++# We want pidof/killall to see our processes not all named "busybox",
++# for this to work, they need to be started under their names, not via "busybox APPLET"
++mkdir -p "$testdir/bin"
++cd "$testdir"
++ln -s -- "$bb" bin/busybox
++ln -s -- "$bb" bin/uhttpd
++# We want our nc, not the system one: we use "local:SOCKET" peer address
++ln -s -- "$bb" bin/nc
++export PATH="$PWD/bin:$PATH"
++
++# Startup
++mkdir -p http/cgi-bin
++#strace -tt -s99 -ff -o ustrace.log -D \
++uhttpd -f -v -h http -p local:uhttpd.socket >uhttpd.log 2>&1 &
++UHPID=$!
++trap 'kill $UHPID 2>/dev/null' EXIT
++sleep 0.1
++test -S uhttpd.socket || die "No uhttpd.socket??"
++
++# Tests
++# A CGI which needs time to print its headers.
++# It shows the CPU time which uhttpd uses meanwhile
++cat >http/cgi-bin/slow.cgi <<'EOF'
++#!/bin/sh
++ticks() { read -r s </proc/$PPID/stat; set -- ${s##*) }; echo $((${12} + ${13})); }
++echo "Content-Type: text/plain"
++t=`ticks`
++sleep 1
++echo
++echo ticks:$((`ticks` - t))
++EOF
++chmod +x http/cgi-bin/slow.cgi
++
++printf 'GET /cgi-bin/slow.cgi HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n' \
++	| nc local:uhttpd.socket >RESPONSE.log || true
++t=`sed -n 's/^ticks://p' RESPONSE.log`
++test "$t" || die "FAIL: no answer"
++test "$t" -lt 20 || die "FAIL: uhttpd used $t ticks of CPU time while it waited for the CGI"
++echo "PASS: ${0##*/}"
++
++# Cleanup
++kill "$UHPID"
++wait
++trap - EXIT
++# FYI for the user (not considered an error): "did my other tests erroneously left running test servers?"
++u=`pidof uhttpd` || true # for set -e
++test "$u" && echo "uhttpd process(es) still exist? pids: $u"
++true # don't exit with possibly nonzero exitcode of "test"
+
+From 695c93df01f81c652b3f0048693be902239180bf Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Thu, 31 Dec 2026 11:06:31 +0000
+Subject: [PATCH 3/3] uhttpd: let the client get the 502 of a CGI which hits
+ its time limit
+
+After -t SEC, the CGI gets SIGALRM. If -T is not larger, uhttpd closed
+the connection at the same moment, with RST. So sometimes the client got
+no response instead of "502". It never got one if the CGI handles
+SIGALRM and needs a bit of time for that.
+
+Close the connection one second later.
+
+This made uhttpd-cgi-t-works fail by chance: 8 times in 400 runs under
+load. Now its CGI needs 0.3 seconds to exit, then it always fails
+without the fix.
+
+function                                             old     new   delta
+refresh_conn_close_deadline                           44      49      +5
+------------------------------------------------------------------------------
+(add/remove: 0/0 grow/shrink: 1/0 up/down: 5/0)                 Total: 5 bytes
+
+Assisted-by: Claude Code (Claude Opus 5.6)
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ networking/uhttpd.c                 | 10 ++++++----
+ testsuite/uhttpd/uhttpd-cgi-t-works |  3 ++-
+ 2 files changed, 8 insertions(+), 5 deletions(-)
+
+diff --git a/networking/uhttpd.c b/networking/uhttpd.c
+index 97bf5f3f3..73fd5801f 100644
+--- a/networking/uhttpd.c
++++ b/networking/uhttpd.c
+@@ -119,7 +119,7 @@
+  * (A CGI's own alarm() call replaces it: presumably it has its own
+  * timeout logic then. While a pipe to the CGI (or a background
+  * grandchild holding its stdout) is open, the conn's no-progress
+- * deadline is max(-T, -t); it reverts to plain -T once only the
++ * deadline is max(-T, -t + 1 sec); it reverts to plain -T once only the
+  * CGI's buffered output remains.)
+  *
+  * Robustness
+@@ -551,9 +551,11 @@ static void refresh_conn_close_deadline(http_conn_t *c)
+ 	) {
+ 		// -t SEC (maybe per-PREFIX via -n), 0: off
+ 		unsigned t = c->cgi_timeout_us;
+-		// If it's larger than -T, use it
+-		if (t > us)
+-			us = t;
++		// If it's not smaller than -T, use it.
++		// +1 sec: the CGI gets SIGALRM after -t SEC, do not close
++		// the conn before the CGI can exit and we can respond
++		if (t >= us)
++			us = t + 1000000;
+ 	}
+ 	ioloop_set_timer12(c, us); // postpone conn close by -T or -t SEC
+ }
+diff --git a/testsuite/uhttpd/uhttpd-cgi-t-works b/testsuite/uhttpd/uhttpd-cgi-t-works
+index 1d31a364c..1363ebd69 100755
+--- a/testsuite/uhttpd/uhttpd-cgi-t-works
++++ b/testsuite/uhttpd/uhttpd-cgi-t-works
+@@ -60,7 +60,8 @@ sleep 8 >/dev/null &
+ #SLEEP_PID=$!
+ #trap 'echo GOT_SIGALRM >sigalrm_got.txt; kill $SLEEP_PID 2>/dev/null; exit' ALRM
+ #^^^ we can just let sleep exit on its own when complete
+-trap 'echo GOT_SIGALRM >sigalrm_got.txt; exit' ALRM
++# (the client must get its 502 even if the CGI does not exit at once)
++trap 'sleep 0.3; echo GOT_SIGALRM >sigalrm_got.txt; exit' ALRM
+ wait # should be interrupted by the signal
+ EOF
+ chmod +x http/cgi-bin/die.cgi

@@ -1,0 +1,156 @@
+From b12bd01802ae631c7a5e5310780de60b6f717ac5 Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Thu, 31 Dec 2026 10:28:51 +0000
+Subject: [PATCH 1/2] tls: server: reject a ClientKeyExchange shorter than the
+ ECDHE key
+
+get_client_key_exchange() checks the length byte of the client's ECDHE
+key, but not whether the message has that many bytes. The server took the
+missing ones from what was left in its input buffer, older messages or
+uninitialised memory, and used them as the client's public key. The
+client can't learn these bytes: they only go into the ECDH computation,
+with the server's secret key for this one connection.
+
+Now the message must have exactly the length byte and the key. The new
+test checks that a shorter one is rejected. On master, the server goes on,
+and exits without an error message when the input ends.
+
+function                                             old     new   delta
+tls_handshake_server_step                           1908    1920     +12
+------------------------------------------------------------------------------
+(add/remove: 0/0 grow/shrink: 1/0 up/down: 12/0)               Total: 12 bytes
+
+Assisted-by: Claude Code (Claude Opus 5.6)
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ networking/tls.c                              |  4 ++
+ .../ssl_server/ssl_server-short-client-key    | 48 +++++++++++++++++++
+ 2 files changed, 52 insertions(+)
+ create mode 100755 testsuite/ssl_server/ssl_server-short-client-key
+
+diff --git a/networking/tls.c b/networking/tls.c
+index 7e09f3957..a823f8795 100644
+--- a/networking/tls.c
++++ b/networking/tls.c
+@@ -3057,6 +3057,7 @@ static int get_client_key_exchange(tls_state_t *tls)
+ 	record = (void*)(tls->inbuf + RECHDR_LEN);
+ 
+ 	if (record->type != HANDSHAKE_CLIENT_KEY_EXCHANGE) {
++ bad_record:
+ 		bad_record_die(tls, "'client key exchange'", len);
+ 	}
+ 	dbg("<< CLIENT_KEY_EXCHANGE");
+@@ -3110,6 +3111,9 @@ static int get_client_key_exchange(tls_state_t *tls)
+ 
+ 		dbg("ECDHE: client pubkey_len:%d", pubkey_len);
+ 
++		if (len != 4 + 1 + pubkey_len)
++			goto bad_record;
++
+ 		/* Compute shared secret using client's public key and our private key */
+ 		if (tls->flags & USE_EC_CURVE_X25519) {
+ 			/* x25519 */
+diff --git a/testsuite/ssl_server/ssl_server-short-client-key b/testsuite/ssl_server/ssl_server-short-client-key
+new file mode 100755
+index 000000000..5aa3233c2
+--- /dev/null
++++ b/testsuite/ssl_server/ssl_server-short-client-key
+@@ -0,0 +1,48 @@
++#!/bin/sh
++
++# A ClientKeyExchange which ends before the client's x25519 key: ssl_server
++# must refuse it, and not take the key from what follows in its input buffer.
++
++# If run by "runtest ssl_server", the script is run in .tmpdir.APPLET/
++# The output (stdout+err) goes to .tmpdir.APPLET/TESTNAME.stdout.txt
++# Under "runtest ssl_server", "set -e" is active, let's set it unconditionally:
++set -e
++
++die() { printf '%s\n' "${0##*/}: $*" >&2; exit 1; }
++
++# If run as "sh [-x] testsuite/APPLET/THIS_TEST", use busybox from cwd:
++if test -x ./busybox; then
++	bb="$PWD/busybox"
++else
++	bb=`command -v busybox` || die "No busybox"
++	echo "Testing this busybox binary: $bb"
++fi
++"$bb" ssl_server --help >/dev/null || die "No ssl_server applet"
++command -v openssl >/dev/null || die "openssl binary needed to create a certificate"
++
++# Prep
++testdir="${0##*/}.testdir"
++rm -rf "$testdir"
++mkdir -p "$testdir"
++cd "$testdir"
++openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=localhost \
++	-keyout key.pem -out cert.pem 2>/dev/null || die "Can't create a certificate"
++cat key.pem cert.pem >test.pem
++
++{
++	# ClientHello: TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256, group x25519
++	printf '\026\003\001\000\067\001\000\000\063\003\003%032d\000\000\002\300\047\001\000' 0
++	printf '\000\010\000\012\000\004\000\002\000\035'
++	# ClientKeyExchange: only the length of the key
++	printf '\026\003\003\000\005\020\000\000\041\040'
++} >client.bin
++
++# Test
++"$bb" ssl_server -f test.pem cat <client.bin >server.bin 2>err.log \
++	&& die "FAIL: no error"
++grep -q "expecting 'client key exchange'" err.log || {
++	cat err.log
++	die "FAIL: a different error"
++}
++
++echo "PASS: ${0##*/}"
+
+From 5fb2bf91914c8be12f1a45d662415fd6f2d61712 Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Thu, 31 Dec 2026 10:28:51 +0000
+Subject: [PATCH 2/2] tls: server: leave no copy of the private key in free
+ memory
+
+The PEM text of the private key is freed after decoding it, but not
+cleared, so it stays in the memory of ssl_server and uhttpd, and malloc()
+can hand it out again as uninitialised memory. The previous commit fixes
+a place which used such memory. No client can read it, but clear it
+anyway, so that an error like this one never touches the key.
+
+Also don't xrealloc() the decoded key to its final size, which can leave
+a copy of it behind.
+
+function                                             old     new   delta
+tls_create_server_ctx                               1098    1104      +6
+------------------------------------------------------------------------------
+(add/remove: 0/0 grow/shrink: 1/0 up/down: 6/0)                 Total: 6 bytes
+
+Assisted-by: Claude Code (Claude Opus 5.6)
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ networking/tls.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/networking/tls.c b/networking/tls.c
+index a823f8795..a001c44d6 100644
+--- a/networking/tls.c
++++ b/networking/tls.c
+@@ -3392,7 +3392,9 @@ static void load_pem_into_ctx(ERRJMP_PARAM struct tls_server_ctx *ctx,
+ 		der_size = block_end - block_type_end; /* worst case size */
+ 		der_data = xmalloc(der_size);
+ 		der_size = decode_base64_or_die(ERRJMP der_data, block_type_end) - der_data;
+-		der_data = xrealloc(der_data, der_size);
++		/* Leave no copy of the key in free memory: clear its text, and
++		 * don't xrealloc(der_data, der_size), which can move the data */
++		nuke_str(block_type_end);
+ 
+ 		keyidx = (n == str_EC_KEY) ? KEY_ECDSA : KEY_RSA;
+ 		if (ctx->keys[keyidx])
+@@ -3466,6 +3468,7 @@ struct tls_server_ctx* FAST_FUNC tls_create_server_ctx(const char *key_pem,
+ 		/* both buffers are NUL-terminated by the reader */
+ 		pem_data = xmalloc(ksz + csz + 1);
+ 		memcpy(mempcpy(pem_data, kd, ksz), cd, csz + 1);
++		nuke_str(kd);
+ 		free(kd);
+ 		free(cd);
+ 	}
