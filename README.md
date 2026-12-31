@@ -1,6 +1,6 @@
 # Backup of my vda-linux/busybox_mirror pull requests
 
-53 pull requests: text, discussion and patches (`git am prs/N.patch`).
+54 pull requests: text, discussion and patches (`git am prs/N.patch`).
 
 | PR | Title | Patch | Copy |
 | --- | --- | --- | --- |
@@ -57,3 +57,4 @@
 | [fork-51](prs/fork-51.md) | testsuite: test the SHA applets if /bin/sh is dash, too | [patch](prs/fork-51.patch) | [fork only](https://github.com/pylaterreur/busybox_mirror/pull/51) |
 | [fork-52](prs/fork-52.md) | *: fix five cases of undefined behavior which UBSan reports | [patch](prs/fork-52.patch) | [fork only](https://github.com/pylaterreur/busybox_mirror/pull/52) |
 | [fork-53](prs/fork-53.md) | libbb: fix wrong SHA-3 hashes of 32-bit builds with -O2 or -O3 | [patch](prs/fork-53.patch) | [fork only](https://github.com/pylaterreur/busybox_mirror/pull/53) |
+| [fork-54](prs/fork-54.md) | *: don't cast pointers which may be unaligned | [patch](prs/fork-54.patch) | [fork only](https://github.com/pylaterreur/busybox_mirror/pull/54) |

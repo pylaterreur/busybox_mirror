@@ -1,0 +1,86 @@
+From 6481c480ee58e537b4b5523a83cf85e5d9e64937 Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Thu, 31 Dec 2026 09:00:03 +0000
+Subject: [PATCH] *: don't cast pointers which may be unaligned
+
+On CPUs which need alignment, move_to_unaligned32(p,v) and the others
+are memcpy(). If p is a cast to (uint32_t*), clang takes it for aligned,
+and makes one store of 32 bits. gcc 4.3.4 did the same, see the comment
+at "struct type_and_class" in dnsd.c.
+
+With clang 21 on sparc64, these died from SIGBUS, and work now:
+dnsd: at the first answer for a name with an odd length
+udhcpd: at "opt staticroutes 10.0.0.0/8 10.127.0.1"
+sha3sum: if input comes in odd pieces, and CONFIG_SHA3_SMALL is 0
+
+The AES code has such a cast, too. There it is harmless: all keys
+which it gets are aligned.
+
+function                                             old     new   delta
+------------------------------------------------------------------------------
+(add/remove: 0/0 grow/shrink: 0/0 up/down: 0/0)                 Total: 0 bytes
+
+Assisted-by: Claude Code (Claude Opus 5.6)
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ libbb/hash_md5_sha.c      | 2 +-
+ networking/dnsd.c         | 4 ++--
+ networking/tls_aes.c      | 2 +-
+ networking/udhcp/common.c | 2 +-
+ 4 files changed, 5 insertions(+), 5 deletions(-)
+
+diff --git a/libbb/hash_md5_sha.c b/libbb/hash_md5_sha.c
+index 2256d59ba..b416702e8 100644
+--- a/libbb/hash_md5_sha.c
++++ b/libbb/hash_md5_sha.c
+@@ -1910,7 +1910,7 @@ void FAST_FUNC sha3_hash(sha3_ctx_t *ctx, const void *buffer, size_t len)
+ 		long *buf = (long*)ctx->state;
+ 		do {
+ 			long v;
+-			move_from_unaligned_long(v, (long*)data);
++			move_from_unaligned_long(v, data);
+ 			*buf++ ^= v;
+ 			data += sizeof(long);
+ 		} while (--count);
+diff --git a/networking/dnsd.c b/networking/dnsd.c
+index a11d83f49..17da21cfe 100644
+--- a/networking/dnsd.c
++++ b/networking/dnsd.c
+@@ -466,9 +466,9 @@ static int process_packet(struct dns_entry *conf_data,
+ 	/* Append answer Resource Record */
+ 	memcpy(answb, query_string, query_len); /* name, type, class */
+ 	answb += query_len;
+-	move_to_unaligned32((uint32_t *)answb, htonl(conf_ttl));
++	move_to_unaligned32(answb, htonl(conf_ttl));
+ 	answb += 4;
+-	move_to_unaligned16((uint16_t *)answb, htons(outr_rlen));
++	move_to_unaligned16(answb, htons(outr_rlen));
+ 	answb += 2;
+ 	memcpy(answb, answstr, outr_rlen);
+ 	answb += outr_rlen;
+diff --git a/networking/tls_aes.c b/networking/tls_aes.c
+index a147f64c6..04c015513 100644
+--- a/networking/tls_aes.c
++++ b/networking/tls_aes.c
+@@ -147,7 +147,7 @@ static int KeyExpansion(uint32_t *RoundKey, const void *key, unsigned key_len)
+ 
+ 	// The first round key is the key itself.
+ 	for (i = 0; i < words_key; i++)
+-		RoundKey[i] = get_unaligned_be32((uint32_t*)key + i);
++		RoundKey[i] = get_unaligned_be32((const uint8_t*)key + i * sizeof(uint32_t));
+ 	// i == words_key now
+ 
+ 	// All other round keys are found from the previous round keys.
+diff --git a/networking/udhcp/common.c b/networking/udhcp/common.c
+index ad580f38d..a3bafcf61 100644
+--- a/networking/udhcp/common.c
++++ b/networking/udhcp/common.c
+@@ -446,7 +446,7 @@ int FAST_FUNC udhcp_str2nip(const char *str, void *arg)
+ 	if (!lsa)
+ 		return 0;
+ 	/* arg maybe unaligned */
+-	move_to_unaligned32((uint32_t*)arg, lsa->u.sin.sin_addr.s_addr);
++	move_to_unaligned32(arg, lsa->u.sin.sin_addr.s_addr);
+ 	free(lsa);
+ 	return 1;
+ }
