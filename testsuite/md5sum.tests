@@ -1,5 +1,6 @@
 #!/bin/sh
-# Used by {ms5,shaN}sum
+# Used by {md5,shaN}sum. The others set $1 and $2 with "set --":
+# dash ignores the arguments of ". FILE ARGS"
 
 # We pipe texts 0...999 bytes long, {md5,shaN}sum them,
 # then {md5,shaN}sum the resulting list.
@@ -38,7 +39,7 @@ done | $sum
 )`
 if test x"$result" != x"$expected  -"; then
 	echo "FAIL: $sum (r:$result exp:$expected)"
-	: $((FAILCOUNT++))
+	FAILCOUNT=$(($FAILCOUNT + 1))
 else
 	echo "PASS: $sum"
 fi
@@ -47,7 +48,7 @@ fi
 >EMPTY
 if $sum -c EMPTY 2>/dev/null; then
 	echo "FAIL: $sum -c EMPTY"
-	: $((FAILCOUNT++))
+	FAILCOUNT=$(($FAILCOUNT + 1))
 else
 	echo "PASS: $sum -c EMPTY"
 fi
