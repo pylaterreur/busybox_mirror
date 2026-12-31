@@ -1,0 +1,115 @@
+From 0f7f41c42443ace6c45c86b8a6258f61b3ea8488 Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Thu, 31 Dec 2026 13:46:43 +0000
+Subject: [PATCH] testsuite: test the SHA applets if /bin/sh is dash, too
+
+sha1sum.tests and the others pass the name of the applet to md5sum.tests
+as an argument of ".". dash ignores such arguments, so on Debian and
+Ubuntu, they test md5sum instead. "make check" does not notice if
+sha256sum, sha384sum, sha512sum or sha3sum is broken (sha1sum.tests has
+four more tests).
+
+Set $1 and $2 with "set --" instead.
+
+Count failures without "++", which dash does not support: it stopped at
+the first failure and skipped the rest of the test.
+
+Assisted-by: Claude Code (Claude Opus 5.6)
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ testsuite/md5sum.tests    |  7 ++++---
+ testsuite/sha1sum.tests   |  3 ++-
+ testsuite/sha256sum.tests |  3 ++-
+ testsuite/sha384sum.tests |  3 ++-
+ testsuite/sha3sum.tests   | 10 +++++-----
+ testsuite/sha512sum.tests |  3 ++-
+ 6 files changed, 17 insertions(+), 12 deletions(-)
+
+diff --git a/testsuite/md5sum.tests b/testsuite/md5sum.tests
+index a6d2b7ffb..626231303 100755
+--- a/testsuite/md5sum.tests
++++ b/testsuite/md5sum.tests
+@@ -1,5 +1,6 @@
+ #!/bin/sh
+-# Used by {ms5,shaN}sum
++# Used by {md5,shaN}sum. The others set $1 and $2 with "set --":
++# dash ignores the arguments of ". FILE ARGS"
+ 
+ # We pipe texts 0...999 bytes long, {md5,shaN}sum them,
+ # then {md5,shaN}sum the resulting list.
+@@ -38,7 +39,7 @@ done | $sum
+ )`
+ if test x"$result" != x"$expected  -"; then
+ 	echo "FAIL: $sum (r:$result exp:$expected)"
+-	: $((FAILCOUNT++))
++	FAILCOUNT=$(($FAILCOUNT + 1))
+ else
+ 	echo "PASS: $sum"
+ fi
+@@ -47,7 +48,7 @@ fi
+ >EMPTY
+ if $sum -c EMPTY 2>/dev/null; then
+ 	echo "FAIL: $sum -c EMPTY"
+-	: $((FAILCOUNT++))
++	FAILCOUNT=$(($FAILCOUNT + 1))
+ else
+ 	echo "PASS: $sum -c EMPTY"
+ fi
+diff --git a/testsuite/sha1sum.tests b/testsuite/sha1sum.tests
+index a0a2dc57e..8c4e999e6 100755
+--- a/testsuite/sha1sum.tests
++++ b/testsuite/sha1sum.tests
+@@ -24,4 +24,5 @@ testing "sha1sum: -bt flag in output" \
+ SKIP=
+ rm EMPTY
+ 
+-. ./md5sum.tests sha1sum d41337e834377140ae7f98460d71d908598ef04f
++set -- sha1sum d41337e834377140ae7f98460d71d908598ef04f
++. ./md5sum.tests
+diff --git a/testsuite/sha256sum.tests b/testsuite/sha256sum.tests
+index d2dd78f2a..f6790760c 100755
+--- a/testsuite/sha256sum.tests
++++ b/testsuite/sha256sum.tests
+@@ -1,3 +1,4 @@
+ #!/bin/sh
+ 
+-. ./md5sum.tests sha256sum 8e1d3ed57ebc130f0f72508446559eeae06451ae6d61b1e8ce46370cfb8963c3
++set -- sha256sum 8e1d3ed57ebc130f0f72508446559eeae06451ae6d61b1e8ce46370cfb8963c3
++. ./md5sum.tests
+diff --git a/testsuite/sha384sum.tests b/testsuite/sha384sum.tests
+index f1449d195..1ddf1eddd 100755
+--- a/testsuite/sha384sum.tests
++++ b/testsuite/sha384sum.tests
+@@ -1,3 +1,4 @@
+ #!/bin/sh
+ 
+-. ./md5sum.tests sha384sum c01420bb6613d4bd00396a82033e59e81486cbb045ae0dd2b4c3332e581b3ce09fb1946d6e283acec685778ff205d485
++set -- sha384sum c01420bb6613d4bd00396a82033e59e81486cbb045ae0dd2b4c3332e581b3ce09fb1946d6e283acec685778ff205d485
++. ./md5sum.tests
+diff --git a/testsuite/sha3sum.tests b/testsuite/sha3sum.tests
+index 631141735..4239071c8 100755
+--- a/testsuite/sha3sum.tests
++++ b/testsuite/sha3sum.tests
+@@ -1,7 +1,7 @@
+ #!/bin/sh
+ 
+-   (. ./md5sum.tests sha3sum         11659f09370139f8ef384f4a6260947fafa6e4fcd87a1ef3f35410e9) \
+-&& (. ./md5sum.tests "sha3sum -a224" 11659f09370139f8ef384f4a6260947fafa6e4fcd87a1ef3f35410e9) \
+-&& (. ./md5sum.tests "sha3sum -a256" 6f69c8d36a9a579a943d878dab38c179d2a9dde12b244aa8840002c0f3d5bb73) \
+-&& (. ./md5sum.tests "sha3sum -a384" 303913449042257996a869e0378323193b4f58d90eea801b12186a3d65640bd3403d3404c63527424ec43dff842c0cd0) \
+-&& (. ./md5sum.tests "sha3sum -a512" e14814dccc2fef967af74eb6710885b35dfe660a362c0609b642404987d24a13dac66ad037e6affa5c42631110231655fcf4c972b1457ac49fb83af8113fc51f)
++   (set -- sha3sum         11659f09370139f8ef384f4a6260947fafa6e4fcd87a1ef3f35410e9; . ./md5sum.tests) \
++&& (set -- "sha3sum -a224" 11659f09370139f8ef384f4a6260947fafa6e4fcd87a1ef3f35410e9; . ./md5sum.tests) \
++&& (set -- "sha3sum -a256" 6f69c8d36a9a579a943d878dab38c179d2a9dde12b244aa8840002c0f3d5bb73; . ./md5sum.tests) \
++&& (set -- "sha3sum -a384" 303913449042257996a869e0378323193b4f58d90eea801b12186a3d65640bd3403d3404c63527424ec43dff842c0cd0; . ./md5sum.tests) \
++&& (set -- "sha3sum -a512" e14814dccc2fef967af74eb6710885b35dfe660a362c0609b642404987d24a13dac66ad037e6affa5c42631110231655fcf4c972b1457ac49fb83af8113fc51f; . ./md5sum.tests)
+diff --git a/testsuite/sha512sum.tests b/testsuite/sha512sum.tests
+index 3bc7cae4f..6eb90ce27 100755
+--- a/testsuite/sha512sum.tests
++++ b/testsuite/sha512sum.tests
+@@ -1,3 +1,4 @@
+ #!/bin/sh
+ 
+-. ./md5sum.tests sha512sum fe413e0f177324d1353893ca0772ceba83fd41512ba63895a0eebb703ef9feac2fb4e92b2cb430b3bda41b46b0cb4ea8307190a5cc795157cfb680a9cd635d0f
++set -- sha512sum fe413e0f177324d1353893ca0772ceba83fd41512ba63895a0eebb703ef9feac2fb4e92b2cb430b3bda41b46b0cb4ea8307190a5cc795157cfb680a9cd635d0f
++. ./md5sum.tests

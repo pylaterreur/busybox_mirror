@@ -1,6 +1,6 @@
 # Backup of my vda-linux/busybox_mirror pull requests
 
-50 pull requests: text, discussion and patches (`git am prs/N.patch`).
+52 pull requests: text, discussion and patches (`git am prs/N.patch`).
 
 | PR | Title | Patch | Copy |
 | --- | --- | --- | --- |
@@ -54,3 +54,5 @@
 | [121](prs/121.md) | testsuite/cpio.tests: replace echo with $ECHO | [patch](prs/121.patch) | [copy](https://github.com/pylaterreur/busybox_mirror/pull/48) |
 | [122](prs/122.md) | testsuite: archive a file of the test in "cpio uses by default uid/gid" | [patch](prs/122.patch) | [copy](https://github.com/pylaterreur/busybox_mirror/pull/49) |
 | [fork-50](prs/fork-50.md) | wget: fix stack overflow in progress bar on FTP resume with unknown size | [patch](prs/fork-50.patch) | [fork only](https://github.com/pylaterreur/busybox_mirror/pull/50) |
+| [fork-51](prs/fork-51.md) | testsuite: test the SHA applets if /bin/sh is dash, too | [patch](prs/fork-51.patch) | [fork only](https://github.com/pylaterreur/busybox_mirror/pull/51) |
+| [fork-52](prs/fork-52.md) | *: fix five cases of undefined behavior which UBSan reports | [patch](prs/fork-52.patch) | [fork only](https://github.com/pylaterreur/busybox_mirror/pull/52) |

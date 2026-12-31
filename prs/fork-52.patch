@@ -1,0 +1,204 @@
+From a48404e79a9df32384059944bc437373093fc606 Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Thu, 31 Dec 2026 11:16:18 +0000
+Subject: [PATCH 1/5] libbb: don't shift into the sign bit in MAXINT, MININT
+ and OFF_T_MAX
+
+(T)1 << (sizeof(T)*8-1) is undefined behavior if T is a signed type.
+With CONFIG_DEBUG_SANITIZE, UBSan reports it on stderr, for example when
+"sleep" parses its argument, so 15 tests of mkfs.vfat and time fail:
+
+libbb/duration.c:73:14: runtime error: left shift of 1 by 63 places
+ cannot be represented in type 'long int'
+
+Shift an unsigned number instead. The code does not change.
+
+Assisted-by: Claude Code (Claude Opus 5.6)
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ include/libbb.h | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/include/libbb.h b/include/libbb.h
+index bf6d0ca0e..f19420af2 100644
+--- a/include/libbb.h
++++ b/include/libbb.h
+@@ -268,13 +268,13 @@ PUSH_AND_SET_FUNCTION_VISIBILITY_TO_HIDDEN
+ #define MAXINT(T) (T)( \
+ 	((T)-1) > 0 \
+ 	? (T)-1 \
+-	: (T)~((T)1 << (sizeof(T)*8-1)) \
++	: (T)~(1ULL << (sizeof(T)*8-1)) \
+ 	)
+ 
+ #define MININT(T) (T)( \
+ 	((T)-1) > 0 \
+ 	? (T)0 \
+-	: ((T)1 << (sizeof(T)*8-1)) \
++	: (T)(1ULL << (sizeof(T)*8-1)) \
+ 	)
+ 
+ /* Large file support */
+@@ -331,7 +331,7 @@ typedef unsigned long uoff_t;
+ # endif
+ #endif
+ /* scary. better ideas? (but do *test* them first!) */
+-#define OFF_T_MAX  ((off_t)~((off_t)1 << (sizeof(off_t)*8-1)))
++#define OFF_T_MAX  ((off_t)~(1ULL << (sizeof(off_t)*8-1)))
+ /* Users report bionic to use 32-bit off_t even if LARGEFILE support is requested.
+  * On musl, !ENABLE_LFS on 32-bit arches thinks that off_t is 32-bit.
+  * We misdetected that. Don't let it build:
+
+From 077b56683ee8c4b7488317d3fa0aa310e10f7702 Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Thu, 31 Dec 2026 11:16:18 +0000
+Subject: [PATCH 2/5] printf: don't do arithmetic on a null pointer
+
+have_width is NULL if the format has no '*', and NULL - 1 is undefined
+behavior. With CONFIG_DEBUG_SANITIZE, UBSan reports it for almost every
+conversion, so 12 tests of printf fail:
+
+coreutils/printf.c:200:17: runtime error: applying non-zero offset
+ 18446744073709551615 to null pointer
+
+have_width points to the first '*', so it is behind have_prec only if it
+is the '*' of ".*".
+
+function                                             old     new   delta
+printf_main                                         1387    1383      -4
+
+Assisted-by: Claude Code (Claude Opus 5.6)
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ coreutils/printf.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/coreutils/printf.c b/coreutils/printf.c
+index 341f5093e..3335d6702 100644
+--- a/coreutils/printf.c
++++ b/coreutils/printf.c
+@@ -197,7 +197,7 @@ static void print_direc(char *format, unsigned fmt_length,
+ 
+ 	have_prec = strstr(format, ".*");
+ 	have_width = strchr(format, '*');
+-	if (have_width - 1 == have_prec)
++	if (have_prec && have_width > have_prec)
+ 		have_width = NULL;
+ 
+ 	/* multiconvert sets errno = 0, but %s needs it cleared */
+
+From 3bf8a86da7d3c4cd49f05d080f378796aa72b39c Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Thu, 31 Dec 2026 11:16:18 +0000
+Subject: [PATCH 3/5] sed: don't do arithmetic on a null pointer
+
+After the last line of a command, eol is NULL, and eol + 1 is undefined
+behavior. UBSan of clang reports it for every "sed COMMAND":
+
+editors/sed.c:1523:16: runtime error: applying non-zero offset 1
+ to null pointer
+
+Use strsep() to split the lines.
+
+function                                             old     new   delta
+add_cmd_block                                         64      68      +4
+
+Assisted-by: Claude Code (Claude Opus 5.6)
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ editors/sed.c | 11 +++--------
+ 1 file changed, 3 insertions(+), 8 deletions(-)
+
+diff --git a/editors/sed.c b/editors/sed.c
+index 029e9b8e7..5644e8ec5 100644
+--- a/editors/sed.c
++++ b/editors/sed.c
+@@ -1512,16 +1512,11 @@ static void process_files(void)
+ 
+ static void add_cmd_block(char *cmdstr)
+ {
+-	char *sv, *eol;
++	char *sv, *line;
+ 
+ 	cmdstr = sv = xstrdup(cmdstr);
+-	do {
+-		eol = strchr(cmdstr, '\n');
+-		if (eol)
+-			*eol = '\0';
+-		add_cmd(cmdstr);
+-		cmdstr = eol + 1;
+-	} while (eol);
++	while ((line = strsep(&cmdstr, "\n")) != NULL)
++		add_cmd(line);
+ 	free(sv);
+ }
+ 
+
+From 40ceff0fe6c80b3f5fdcb1ac73c2fbe93d03444e Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Thu, 31 Dec 2026 11:16:18 +0000
+Subject: [PATCH 4/5] tls: don't shift into the sign bit in the AES key
+ expansion
+
+sbox[] is uint8_t, so it is promoted to int, and 255 << 24 does not fit
+into an int. UBSan reports this undefined behavior in nearly every TLS
+handshake:
+
+networking/tls_aes.c:120:32: runtime error: left shift of 255 by 24 places
+ cannot be represented in type 'int'
+
+The code does not change.
+
+Assisted-by: Claude Code (Claude Opus 5.6)
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ networking/tls_aes.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/networking/tls_aes.c b/networking/tls_aes.c
+index a147f64c6..a74430575 100644
+--- a/networking/tls_aes.c
++++ b/networking/tls_aes.c
+@@ -117,7 +117,7 @@ static const uint8_t rsbox[] = {
+ // applies the S-box to each of the four bytes to produce an output word.
+ static uint32_t Subword(uint32_t x)
+ {
+-	return (sbox[(x >> 24)      ] << 24)
++	return ((uint32_t)sbox[(x >> 24)] << 24)
+ 	|      (sbox[(x >> 16) & 255] << 16)
+ 	|      (sbox[(x >> 8 ) & 255] << 8 )
+ 	|      (sbox[(x      ) & 255]      );
+
+From 7277660a66153db279769566c68e1c6a802ebb35 Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Thu, 31 Dec 2026 13:19:14 +0000
+Subject: [PATCH 5/5] telnet: don't shift into the sign bit in
+ put_byte4_x_y_z_t()
+
+IAC is 255, and 255 << 24 does not fit into an int. UBSan reports this
+undefined behavior when telnet sends the terminal type or the user name:
+
+networking/telnet.c:408:2: runtime error: left shift of 255 by 24 places
+ cannot be represented in type 'int'
+
+The code does not change.
+
+Assisted-by: Claude Code (Claude Opus 5.6)
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ networking/telnet.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/networking/telnet.c b/networking/telnet.c
+index c073c1d0d..9b1770ce2 100644
+--- a/networking/telnet.c
++++ b/networking/telnet.c
+@@ -384,7 +384,7 @@ static void put_byte4_msb_lsb(unsigned x_y_z_t)
+ 	put_byte2_msb_lsb(x_y_z_t);  /* "... & 0xffff" is implicit */
+ }
+ #define put_byte4_x_y_z_t(x,y,z,t) \
+-	put_byte4_msb_lsb(((x)<<24) + ((y)<<16) + ((z)<<8) + (t))
++	put_byte4_msb_lsb(((unsigned)(x)<<24) + ((y)<<16) + ((z)<<8) + (t))
+ 
+ /* Send a byte in subnegotiation, escaping IAC (0xFF) as IAC IAC */
+ static void put_byte_iac_escaped(int c)
