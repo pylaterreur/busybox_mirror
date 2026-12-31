@@ -1186,6 +1186,8 @@ static int NOINLINE retrieve_file_data(FILE *dfp)
 		 */
 	}
 
+	if (!G.got_clen)
+		G.content_len = 0; /* was not used until now, can be garbage */
 	/* Draw full bar and free its resources */
 	G.chunked = 0;  /* makes it show 100% even for chunked download */
 	G.got_clen = 1; /* makes it show 100% even for download of (formerly) unknown size */

@@ -1,0 +1,50 @@
+#!/bin/sh
+# FEATURE: CONFIG_FEATURE_UNIX_LOCAL CONFIG_TCPSVD
+
+# The length of a redirect must not be used for the file which comes next
+
+set -e
+
+die() { printf '%s\n' "${0##*/}: $*" >&2; exit 1; }
+
+# If run as "sh [-x] testsuite/APPLET/THIS_TEST", use busybox from cwd:
+if test -x ./busybox; then
+	bb="$PWD/busybox"
+else
+	bb=`command -v busybox` || die "No busybox"
+	echo "Testing this busybox binary: $bb"
+fi
+
+# Prep
+testdir="${0##*/}.testdir"
+rm -rf "$testdir"
+mkdir "$testdir"
+cd "$testdir"
+cat >httpd.sh <<'EOF'
+read -r method path version
+echo "$path" >>log
+while read -r header && test ${#header} -gt 1; do :; done
+if test "$path" = /old; then
+	printf 'HTTP/1.1 302 Found\r\nContent-Length: 5\r\nLocation: /new\r\n\r\nMoved'
+else
+	printf 'HTTP/1.1 200 OK\r\n\r\nHello World'
+fi
+EOF
+
+# Startup
+"$bb" tcpsvd local:http.socket 0 sh httpd.sh &
+SVPID=$!
+trap 'kill $SVPID 2>/dev/null' EXIT
+sleep 0.1
+
+# Tests
+"$bb" wget -O out.txt http://local:http.socket/old 2>err.txt \
+	|| die "FAIL: exit code $?: `cat err.txt`"
+test "`cat out.txt`" = "Hello World" || die "FAIL: wrong data"
+test "`grep -c new log`" = 1 || die "FAIL: downloaded `grep -c new log` times"
+echo "PASS: ${0##*/}"
+
+# Cleanup
+kill $SVPID
+wait
+trap - EXIT
