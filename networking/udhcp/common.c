@@ -446,7 +446,7 @@ int FAST_FUNC udhcp_str2nip(const char *str, void *arg)
 	if (!lsa)
 		return 0;
 	/* arg maybe unaligned */
-	move_to_unaligned32((uint32_t*)arg, lsa->u.sin.sin_addr.s_addr);
+	move_to_unaligned32(arg, lsa->u.sin.sin_addr.s_addr);
 	free(lsa);
 	return 1;
 }

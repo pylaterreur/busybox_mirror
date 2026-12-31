@@ -147,7 +147,7 @@ static int KeyExpansion(uint32_t *RoundKey, const void *key, unsigned key_len)
 
 	// The first round key is the key itself.
 	for (i = 0; i < words_key; i++)
-		RoundKey[i] = get_unaligned_be32((uint32_t*)key + i);
+		RoundKey[i] = get_unaligned_be32((const uint8_t*)key + i * sizeof(uint32_t));
 	// i == words_key now
 
 	// All other round keys are found from the previous round keys.
