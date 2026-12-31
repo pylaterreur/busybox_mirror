@@ -1,4 +1,4 @@
-From 17d4de74aceb009f83625c1d7bf058dc6c4c3181 Mon Sep 17 00:00:00 2001
+From 2a86913adb5ae2adb5a11adafaceeef65efe0a23 Mon Sep 17 00:00:00 2001
 From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
 Date: Thu, 31 Dec 2026 09:50:50 +0000
 Subject: [PATCH] tls: do not take an empty record for the end of the
@@ -20,11 +20,11 @@ The code size does not change.
 Assisted-by: Claude Code (Claude Opus 5.6)
 Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
 ---
- networking/tls.c | 42 +++++++++++++++++++++++++++++++++++++++++-
- 1 file changed, 41 insertions(+), 1 deletion(-)
+ networking/tls.c | 44 +++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 43 insertions(+), 1 deletion(-)
 
 diff --git a/networking/tls.c b/networking/tls.c
-index 7e09f3957..652256a0d 100644
+index 7e09f3957..4e6ed33a9 100644
 --- a/networking/tls.c
 +++ b/networking/tls.c
 @@ -2640,7 +2640,7 @@ void FAST_FUNC tls_run_copy_loop(tls_state_t *tls, unsigned flags)
@@ -36,7 +36,7 @@ index 7e09f3957..652256a0d 100644
  				/* TLS protocol has no real concept of one-sided shutdowns:
  				 * if we get "TLS EOF" from the peer, writes will fail too
  				 */
-@@ -2662,6 +2662,46 @@ void FAST_FUNC tls_run_copy_loop(tls_state_t *tls, unsigned flags)
+@@ -2662,6 +2662,48 @@ void FAST_FUNC tls_run_copy_loop(tls_state_t *tls, unsigned flags)
  	}
  }
  
@@ -51,7 +51,7 @@ index 7e09f3957..652256a0d 100644
 +	};
 +	tls_state_t *tls = new_tls_state();
 +	struct fd_pair net, out;
-+	int old_stdout, len;
++	int old_stdin, old_stdout, len;
 +	char buf[8];
 +
 +	xpiped_pair(net);
@@ -60,10 +60,12 @@ index 7e09f3957..652256a0d 100644
 +	close(net.wr);
 +	tls->ifd = net.rd;
 +
++	old_stdin = dup(STDIN_FILENO);
 +	xmove_fd(xopen(bb_dev_null, O_RDONLY), STDIN_FILENO);
 +	old_stdout = dup(STDOUT_FILENO);
 +	xmove_fd(out.wr, STDOUT_FILENO);
 +	tls_run_copy_loop(tls, 0);
++	xmove_fd(old_stdin, STDIN_FILENO);
 +	xmove_fd(old_stdout, STDOUT_FILENO);
 +
 +	len = read(out.rd, buf, sizeof(buf));

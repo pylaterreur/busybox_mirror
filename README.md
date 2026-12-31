@@ -1,6 +1,6 @@
 # Backup of my vda-linux/busybox_mirror pull requests
 
-47 pull requests: text, discussion and patches (`git am prs/N.patch`).
+48 pull requests: text, discussion and patches (`git am prs/N.patch`).
 
 | PR | Title | Patch | Copy |
 | --- | --- | --- | --- |
@@ -51,3 +51,4 @@
 | [118](prs/118.md) | testsuite: uhttpd: fix tests which depend on installed programs or on timing | [patch](prs/118.patch) | [copy](https://github.com/pylaterreur/busybox_mirror/pull/44) |
 | [119](prs/119.md) | wget: fix --post-data and --post-file | [patch](prs/119.patch) | [copy](https://github.com/pylaterreur/busybox_mirror/pull/45) |
 | [120](prs/120.md) | tls: P256: do not break the aliasing rules in the 64-bit code | [patch](prs/120.patch) | [copy](https://github.com/pylaterreur/busybox_mirror/pull/46) |
+| [121](prs/121.md) | testsuite/cpio.tests: replace echo with $ECHO | [patch](prs/121.patch) | [copy](https://github.com/pylaterreur/busybox_mirror/pull/48) |
