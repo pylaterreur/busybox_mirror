@@ -1512,16 +1512,11 @@ static void process_files(void)
 
 static void add_cmd_block(char *cmdstr)
 {
-	char *sv, *eol;
+	char *sv, *line;
 
 	cmdstr = sv = xstrdup(cmdstr);
-	do {
-		eol = strchr(cmdstr, '\n');
-		if (eol)
-			*eol = '\0';
-		add_cmd(cmdstr);
-		cmdstr = eol + 1;
-	} while (eol);
+	while ((line = strsep(&cmdstr, "\n")) != NULL)
+		add_cmd(line);
 	free(sv);
 }
 

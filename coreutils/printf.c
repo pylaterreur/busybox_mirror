@@ -197,7 +197,7 @@ static void print_direc(char *format, unsigned fmt_length,
 
 	have_prec = strstr(format, ".*");
 	have_width = strchr(format, '*');
-	if (have_width - 1 == have_prec)
+	if (have_prec && have_width > have_prec)
 		have_width = NULL;
 
 	/* multiconvert sets errno = 0, but %s needs it cleared */

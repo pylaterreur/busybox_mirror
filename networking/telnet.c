@@ -384,7 +384,7 @@ static void put_byte4_msb_lsb(unsigned x_y_z_t)
 	put_byte2_msb_lsb(x_y_z_t);  /* "... & 0xffff" is implicit */
 }
 #define put_byte4_x_y_z_t(x,y,z,t) \
-	put_byte4_msb_lsb(((x)<<24) + ((y)<<16) + ((z)<<8) + (t))
+	put_byte4_msb_lsb(((unsigned)(x)<<24) + ((y)<<16) + ((z)<<8) + (t))
 
 /* Send a byte in subnegotiation, escaping IAC (0xFF) as IAC IAC */
 static void put_byte_iac_escaped(int c)
