@@ -1,0 +1,230 @@
+From d9593bca8fdd827680e94354476290edd877ad9d Mon Sep 17 00:00:00 2001
+From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+Date: Thu, 31 Dec 2026 12:53:16 +0000
+Subject: [PATCH] wget: fix stack overflow in progress bar on FTP resume with
+ unknown size
+
+If the server does not tell the length, G.content_len is not valid:
+after REST, it is -G.beg_range. But for the last update of the progress
+bar, retrieve_file_data() sets G.got_clen to 1, and it gets used.
+
+So the total size is too small. If less data came than was there before,
+bb_progress_update() writes past the end of buf[]:
+
+out.txt              2100% *** buffer overflow detected ***: terminated
+
+Since c558c9e8a, this happens every time. Releases since 1.19.0
+(2384a357f) have the same wrong size, and can overflow too, but rarely.
+
+If more data came, wget takes the complete file for an incomplete one,
+and tries again, 20 times. The same happens over HTTP if content_len is
+from a redirect, and the file comes without a length.
+
+Clear content_len if it was not valid, and never draw more stars than
+buf[] can hold.
+
+function                                             old     new   delta
+retrieve_file_data                                  1069    1082     +13
+bb_progress_update                                   705     707      +2
+------------------------------------------------------------------------------
+(add/remove: 0/0 grow/shrink: 2/0 up/down: 15/0)               Total: 15 bytes
+
+Assisted-by: Claude Code (Claude Opus 5.6)
+Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
+---
+ libbb/progress.c                       | 32 ++++++++++++-
+ networking/wget.c                      |  2 +
+ testsuite/wget/wget-ftp-resume-no-size | 66 ++++++++++++++++++++++++++
+ testsuite/wget/wget-redirect-no-length | 50 +++++++++++++++++++
+ 4 files changed, 149 insertions(+), 1 deletion(-)
+ create mode 100755 testsuite/wget/wget-ftp-resume-no-size
+ create mode 100755 testsuite/wget/wget-redirect-no-length
+
+diff --git a/libbb/progress.c b/libbb/progress.c
+index d071ce705..79b12fa0f 100644
+--- a/libbb/progress.c
++++ b/libbb/progress.c
+@@ -133,7 +133,8 @@ int FAST_FUNC bb_progress_update(bb_progress_t *p,
+ 		unsigned beg_and_transferred; /* does not need uoff_t, see scaling code */
+ 		unsigned ratio;
+ 
+-		beg_and_transferred = beg_size + transferred;
++		/* MIN: if totalsize is wrong, do not overflow buf[] below */
++		beg_and_transferred = MIN(beg_size + transferred, totalsize);
+ 		ratio = 100 * beg_and_transferred / totalsize;
+ 		/* can't overflow ^^^^^^^^^^^^^^^ */
+ 		fprintf(stderr, "%3u%% ", ratio);
+@@ -213,3 +214,32 @@ int FAST_FUNC bb_progress_update(bb_progress_t *p,
+ 		fputc('\n', stderr);
+ 	return notty;
+ }
++
++#if ENABLE_UNIT_TEST
++
++BBUNIT_DEFINE_TEST(progress_wrong_totalsize)
++{
++	bb_progress_t pmt;
++	int fd[2], old_stderr;
++	ssize_t len;
++	char buf[1024];
++
++	xpipe(fd);
++	old_stderr = dup(STDERR_FILENO);
++	xmove_fd(fd[1], STDERR_FILENO);
++	bb_progress_init(&pmt, "file");
++	pmt.last_update_sec = 0; /* force update */
++	bb_progress_update(&pmt, /*beg_size:*/ 100, /*transferred:*/ 5, /*totalsize:*/ 5);
++	bb_progress_free(&pmt);
++	xmove_fd(old_stderr, STDERR_FILENO);
++	len = safe_read(fd[0], buf, sizeof(buf) - 1);
++	close(fd[0]);
++
++	BBUNIT_ASSERT_TRUE(len > 0);
++	buf[len] = '\0';
++	BBUNIT_ASSERT_NOTNULL(strstr(buf, " 100% "));
++
++	BBUNIT_ENDTEST;
++}
++
++#endif /* ENABLE_UNIT_TEST */
+diff --git a/networking/wget.c b/networking/wget.c
+index 5cdef1935..33be0246e 100644
+--- a/networking/wget.c
++++ b/networking/wget.c
+@@ -1186,6 +1186,8 @@ static int NOINLINE retrieve_file_data(FILE *dfp)
+ 		 */
+ 	}
+ 
++	if (!G.got_clen)
++		G.content_len = 0; /* was not used until now, can be garbage */
+ 	/* Draw full bar and free its resources */
+ 	G.chunked = 0;  /* makes it show 100% even for chunked download */
+ 	G.got_clen = 1; /* makes it show 100% even for download of (formerly) unknown size */
+diff --git a/testsuite/wget/wget-ftp-resume-no-size b/testsuite/wget/wget-ftp-resume-no-size
+new file mode 100755
+index 000000000..7898a57f3
+--- /dev/null
++++ b/testsuite/wget/wget-ftp-resume-no-size
+@@ -0,0 +1,66 @@
++#!/bin/sh
++# FEATURE: CONFIG_FEATURE_UNIX_LOCAL CONFIG_FEATURE_WGET_FTP CONFIG_TCPSVD
++
++# "wget -c" from an FTP server which does not have the SIZE command:
++# wget had a wrong total size for the progress bar and drew a much too long one
++
++set -e
++
++die() { printf '%s\n' "${0##*/}: $*" >&2; exit 1; }
++
++# If run as "sh [-x] testsuite/APPLET/THIS_TEST", use busybox from cwd:
++if test -x ./busybox; then
++	bb="$PWD/busybox"
++else
++	bb=`command -v busybox` || die "No busybox"
++	echo "Testing this busybox binary: $bb"
++fi
++
++# Prep
++testdir="${0##*/}.testdir"
++rm -rf "$testdir"
++mkdir "$testdir"
++cd "$testdir"
++# The data connection comes to the same socket
++cat >ftpd.sh <<'EOF'
++if test -e passive; then
++	rm passive
++	while ! test -e retr; do sleep 0.1; done
++	cat rest
++	exit
++fi
++echo "220 Hi"
++while read -r cmd arg; do
++	echo "$cmd $arg" >>ftp.log
++	case $cmd in
++	USER*) echo "230 Logged in";;
++	TYPE*) echo "200 OK";;
++	EPSV*) >passive; echo "229 Passive mode (|||1|)";;
++	PASV*) >passive; echo "227 Passive mode (127,0,0,1,0,1)";;
++	REST*) echo "350 Restarting";;
++	RETR*) >retr; printf '150 Here it comes\r\n226 Done\r\n';;
++	*)     echo "500 Unknown command";;
++	esac
++done
++EOF
++
++# Startup
++"$bb" tcpsvd local:ftp.socket 0 sh ftpd.sh &
++SVPID=$!
++trap 'kill $SVPID 2>/dev/null' EXIT
++sleep 0.1
++
++# Tests
++printf %0100d 0 >out.txt
++printf World >rest
++cat out.txt rest >expected.txt
++"$bb" wget -c -O out.txt ftp://local:ftp.socket/file 2>err.txt \
++	|| die "FAIL: exit code $?: `cat err.txt`"
++grep -q "REST 100" ftp.log || die "FAIL: the download was not resumed"
++cmp expected.txt out.txt || die "FAIL: wrong data"
++echo "PASS: ${0##*/}"
++
++# Cleanup
++kill $SVPID
++wait
++trap - EXIT
+diff --git a/testsuite/wget/wget-redirect-no-length b/testsuite/wget/wget-redirect-no-length
+new file mode 100755
+index 000000000..b6f23dc43
+--- /dev/null
++++ b/testsuite/wget/wget-redirect-no-length
+@@ -0,0 +1,50 @@
++#!/bin/sh
++# FEATURE: CONFIG_FEATURE_UNIX_LOCAL CONFIG_TCPSVD
++
++# The length of a redirect must not be used for the file which comes next
++
++set -e
++
++die() { printf '%s\n' "${0##*/}: $*" >&2; exit 1; }
++
++# If run as "sh [-x] testsuite/APPLET/THIS_TEST", use busybox from cwd:
++if test -x ./busybox; then
++	bb="$PWD/busybox"
++else
++	bb=`command -v busybox` || die "No busybox"
++	echo "Testing this busybox binary: $bb"
++fi
++
++# Prep
++testdir="${0##*/}.testdir"
++rm -rf "$testdir"
++mkdir "$testdir"
++cd "$testdir"
++cat >httpd.sh <<'EOF'
++read -r method path version
++echo "$path" >>log
++while read -r header && test ${#header} -gt 1; do :; done
++if test "$path" = /old; then
++	printf 'HTTP/1.1 302 Found\r\nContent-Length: 5\r\nLocation: /new\r\n\r\nMoved'
++else
++	printf 'HTTP/1.1 200 OK\r\n\r\nHello World'
++fi
++EOF
++
++# Startup
++"$bb" tcpsvd local:http.socket 0 sh httpd.sh &
++SVPID=$!
++trap 'kill $SVPID 2>/dev/null' EXIT
++sleep 0.1
++
++# Tests
++"$bb" wget -O out.txt http://local:http.socket/old 2>err.txt \
++	|| die "FAIL: exit code $?: `cat err.txt`"
++test "`cat out.txt`" = "Hello World" || die "FAIL: wrong data"
++test "`grep -c new log`" = 1 || die "FAIL: downloaded `grep -c new log` times"
++echo "PASS: ${0##*/}"
++
++# Cleanup
++kill $SVPID
++wait
++trap - EXIT
