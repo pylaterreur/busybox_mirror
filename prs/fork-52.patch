@@ -134,7 +134,7 @@ index 029e9b8e7..5644e8ec5 100644
  }
  
 
-From 40ceff0fe6c80b3f5fdcb1ac73c2fbe93d03444e Mon Sep 17 00:00:00 2001
+From 845f39bc8f3a460ebf4858704bac4b6babf541d8 Mon Sep 17 00:00:00 2001
 From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
 Date: Thu, 31 Dec 2026 11:16:18 +0000
 Subject: [PATCH 4/5] tls: don't shift into the sign bit in the AES key
@@ -152,24 +152,30 @@ The code does not change.
 Assisted-by: Claude Code (Claude Opus 5.6)
 Signed-off-by: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
 ---
- networking/tls_aes.c | 2 +-
- 1 file changed, 1 insertion(+), 1 deletion(-)
+ networking/tls_aes.c | 8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
 
 diff --git a/networking/tls_aes.c b/networking/tls_aes.c
-index a147f64c6..a74430575 100644
+index a147f64c6..7d19aab9e 100644
 --- a/networking/tls_aes.c
 +++ b/networking/tls_aes.c
-@@ -117,7 +117,7 @@ static const uint8_t rsbox[] = {
+@@ -117,10 +117,10 @@ static const uint8_t rsbox[] = {
  // applies the S-box to each of the four bytes to produce an output word.
  static uint32_t Subword(uint32_t x)
  {
 -	return (sbox[(x >> 24)      ] << 24)
-+	return ((uint32_t)sbox[(x >> 24)] << 24)
- 	|      (sbox[(x >> 16) & 255] << 16)
- 	|      (sbox[(x >> 8 ) & 255] << 8 )
- 	|      (sbox[(x      ) & 255]      );
+-	|      (sbox[(x >> 16) & 255] << 16)
+-	|      (sbox[(x >> 8 ) & 255] << 8 )
+-	|      (sbox[(x      ) & 255]      );
++	return ((uint32_t)sbox[(x >> 24)      ] << 24)
++	|      ((uint32_t)sbox[(x >> 16) & 255] << 16)
++	|      ((uint32_t)sbox[(x >> 8 ) & 255] << 8 )
++	|      (          sbox[(x      ) & 255]      );
+ }
+ 
+ // This function produces Nb(Nr+1) round keys.
 
-From 7277660a66153db279769566c68e1c6a802ebb35 Mon Sep 17 00:00:00 2001
+From b53ddf6b9438e77abb4cb9ad0301c9108a082694 Mon Sep 17 00:00:00 2001
 From: Pierre-Yves Le Borgne <pylaterreur@gmail.com>
 Date: Thu, 31 Dec 2026 13:19:14 +0000
 Subject: [PATCH 5/5] telnet: don't shift into the sign bit in

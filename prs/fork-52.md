@@ -4,7 +4,7 @@
 - State: open
 - Opened: 2026-12-31T14:05:20Z
 - Branch: `ubsan-reports`
-- Commit: `7277660a66153db279769566c68e1c6a802ebb35`
+- Commit: `b53ddf6b9438e77abb4cb9ad0301c9108a082694`
 
 In a gcc build with `CONFIG_DEBUG_SANITIZE`, 27 tests fail on master only because UBSan prints a report to stderr: 12 tests of printf, 9 of mkfs.vfat and 6 of time. With this change they pass.
 
